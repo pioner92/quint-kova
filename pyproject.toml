@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "quint-kova"
 version = "0.4.0"
-description = "Official typed-AST Quint to Kova Next native compiler, simulator, ITF verifier, and shadow-mode runner"
+description = "Compile bounded Quint simulations to native Kova executables and replay Quint ITF traces"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"

@@ -1,131 +1,80 @@
 # quint-kova
 
-**Official typed-AST Quint → [Kova Next](https://github.com/pioner92/kova-next) native compiler, simulator, ITF trace verifier, and shadow-mode runner.**
+Run bounded [Quint](https://github.com/informalsystems/quint) simulations as native executables. Keep the model, invariants and named tests in the same `.qnt` file; no hand-written Kova translation is needed.
 
-`quint-kova` compiles a strictly verified bounded subset of [Quint](https://github.com/informalsystems/quint) (0.35+) specifications directly from Quint's official typechecked/flattened AST into standalone native Kova binaries — keeping `.qnt` files as the single canonical source of truth with **zero manual rewrites**.
+The official Quint frontend typechecks and flattens the model. `quint-kova` then translates the supported subset to [Kova](https://github.com/kovalang-org/kova) and emits a native executable. Kova targets ARM64 and x86-64 directly, without translating through C/C++ or using Clang/LLVM for code generation. This is an independent tool, not an official Quint backend.
 
----
+[Quick start](#quick-start) · [Benchmarks](#benchmarks) · [Supported subset](docs/supported-subset.md) · [How it works](docs/architecture.md)
 
-## Key Properties
+## Quick start
 
-- **Official Quint frontend:** Runs `@informalsystems/quint` (`load -> parse -> typecheck -> compile --flatten`) first. Syntax and type errors always fail closed.
-- **Strict fail-closed contract:**
-  - *Pre-selection:* Unsupported constructs (e.g., `BigInt` outside signed `i64`, order-dependent `Set.fold`, `chooseSome`, LTL temporal operators) are cleanly rejected before execution and fall back to standard Quint in `shadow` mode.
-  - *Post-selection:* Once compiled to Kova, any lowering, compiler, cache-integrity, overflow, invariant, named-test, or oracle-mismatch error is a hard failure — never silently masked by fallback.
-- **Binary-only cryptographic cache:** Caches compiled native executables and lowering metadata (never simulation/test verdicts), keyed by transitive `.qnt` source closure, Quint package identity, lowering source hashes, semantics/schema versions, bounds, compile profile, Kova binary SHA-256, and host architecture, with atomic publishing and TOCTOU verification.
-- **Hierarchical Quint scheduler:** Exact 64-bit wrapping Squares RNG (matching Quint TS), Fisher-Yates `actionAny` branch weighting, and one independent `Pick1`/`PickCursor` per lexical `nondet` let (re-drawing inner choices on outer retries).
-- **Rich Quint type & language support:** Arbitrary-depth nested `Set`, `List`, `Map`, closed `Record`s, `Tuple`s (including unit `()`), algebraic `Sum` types (`variant`/`matchVariant`), parameterized multi-module imports/exports/instances, polymorphic `def`s, lexical closures, compact pure helpers (`helper_<id>`), lazy `compound_ite`, `List.foldl`, provably order-independent `Set.fold`, and lazy/materialized `powerset` & `setOfMaps`.
-- **Differential shadow verification:** Replays real Quint ITF traces step-by-step against the generated native binary, compares named tests and invariant verdicts, and supports ASan/UBSan builds (`--verify-sanitizer`).
+Start with Python 3.11+, Node.js 20+ and the public [Kova 0.3.1 release](https://github.com/kovalang-org/kova/releases/tag/v0.3.1), with `kova` on your `PATH`. The commands below use the upstream compiler on macOS; other Kova versions are not covered by the benchmark.
 
----
-
-## Requirements
-
-- Python `>= 3.11`
-- Node.js `>= 20` and `@informalsystems/quint` (`0.35.x`)
-- [Kova Next](https://github.com/pioner92/kova-next) compiler (`kova` or `kova_proved`)
-
----
-
-## Installation
-
-```bash
-pip install -e .
+```sh
+git clone https://github.com/pioner92/quint-kova.git
+cd quint-kova
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e .
+npm install --no-save --package-lock=false @informalsystems/quint@0.35.0
+export QUINT_BIN="$PWD/node_modules/.bin/quint"
+export KOVA_BIN="$(command -v kova)"
 ```
 
-Configure toolchain locations (or ensure `quint` and `kova` / `kova_proved` are in `PATH`):
+Try the [counter model](tests/fixtures/counter_record.qnt). Its counter can only increment while active and below the limit, making it a small example with a meaningful invariant.
 
-```bash
-export QUINT_BIN=/path/to/quint
-export KOVA_BIN=/path/to/kova_proved
+```sh
+model=tests/fixtures/counter_record.qnt
+quint-kova sim "$model" --invariant=inv_all --max-samples=2000 --max-steps=30 --seed=0x4567
+quint-kova tests "$model"
 ```
 
----
+`sim` reports the number of traces and steps; `tests` runs the model's named scenarios. The first simulation builds an executable. Repeating it can reuse the binary, **never the verdict**: the simulation still runs. For a toolchain installed elsewhere, set `QUINT_BIN` or `KOVA_BIN` to an executable path.
 
-## Quick Start
+## Benchmarks
 
-```bash
-# 1. Inspect support status across a directory of .qnt models
-quint-kova check-support tests/fixtures/
+On five [public models](tests/fixtures), the official Quint commands took **15.44 s** with TypeScript and **4.74 s** with Rust. Running the prepared Kova executables took **0.57 s** in total. Including the reported first build and simulation for each model, Kova took **2.55 s**.
 
-# 2. Compile a model into a cached native release binary
-quint-kova compile tests/fixtures/counter_record.qnt
+| Model | Trace budget | Quint TS | Quint Rust¹ | Kova: build + run | Kova: already built² |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `counter_record` | 10,000 | 3,423 ms | 1,155 ms | 387 ms | 19.0 ms |
+| `sum_variants` | 10,000 | 4,489 ms | 1,182 ms | 440 ms | 57.2 ms |
+| `multi_mod_app` | 5,000 | 1,519 ms | 645 ms | 439 ms | 46.7 ms |
+| `powerset_maps` | 5,000 | 2,169 ms | 630 ms | 469 ms | 97.5 ms |
+| `bounded_collections` | 5,000 | 3,835 ms | 1,130 ms | 818 ms | 354.2 ms |
+| **Total** | **35,000** | **15.44 s** | **4.74 s** | **2.55 s** | **0.57 s** |
 
-# 3. Run native simulation (2000 traces x 30 steps)
-quint-kova sim tests/fixtures/counter_record.qnt --max-samples=2000 --max-steps=30 --seed=0x4567
+¹ Apple silicon, Quint 0.35.0, single-threaded Rust evaluator, invariant `inv_all`, seed `0x4567`, at most 30 steps per trace. The native timings in this table used **Kova Next**. The public upstream compiler used in the quick start was tested separately; these are not its timings.
 
-# 4. Search for an observation witness
-quint-kova sim tests/fixtures/counter_record.qnt --observation=wasLocked --no-invariant
+² Median of three prepared runs per model. The resulting **26.9× vs TypeScript** and **8.3× vs Rust** compare the sum of prepared-native times against the official CLI times. They do **not** measure the speedup of invoking a fresh `quint-kova sim` command with a warm cache. The [method and runner](benchmarks/README.md) separate those cases and include the reported memory and build figures.
 
-# 5. Execute named `run test_*` scenarios natively
-quint-kova tests tests/fixtures/counter_record.qnt
+## Check a model against Quint
 
-# 6. Run shadow-mode verification against Quint (ITF replay + named tests + ASan/UBSan)
-quint-kova shadow tests/fixtures/ --oracle=rust --replay-traces=4 --verify-sanitizer
-
-# 7. Run a mutation red-check (expect the invariant to catch the injected bug)
-quint-kova red-check tests/fixtures/counter_record.qnt \
-  --invariant=inv_bounds \
-  --find="st.count < st.limit" \
-  --replace="st.count <= st.limit" \
-  --max-samples=500 --max-steps=20
+```sh
+quint-kova check-support "$model"
+quint-kova shadow "$model" --oracle=rust --replay-traces=4
 ```
 
----
+`check-support` explains whether a model can use the native backend. `shadow` runs an official Quint evaluator as a reference, compares named-test and simulation verdicts, and replays its ITF traces against the compiled model. Unsupported models can use the reference evaluator in shadow mode. A type error, a native failure after selection, or a mismatch is reported as a failure, not retried as a success.
 
-## Architecture
+For direct use, `quint-kova compile "$model"` prints JSON containing the path to the executable. For a targeted check, `quint-kova red-check` mutates a model and checks whether the invariant catches the change. See `quint-kova --help` for options.
 
-```
-  .qnt (+ transitive imports)
-        │
-        ▼
-  Official Quint Frontend (quint typecheck / flatten_quint.mjs)
-        │  typed FlatModule JSON (BigInt-safe)
-        ▼
-  Contextual Empty-Collection Specialization (specialize.py)
-        │
-        ▼
-  Unified Lowerer (lower.py + types.py)
-        │  Recursive TypeRegistry, HelperDefs, FoldDefs, ActionTree
-        ▼
-  Kova Code Emitter (emit.py + scheduler.py)
-        │  Zero-warning Kova source + Squares RNG + PickCursor + ITF replay
-        ▼
-  Kova Compiler (default / release / sanitize) -> Atomic Binary Cache (cache.py)
-        │
-        ▼
-  Native Execution & Shadow Verifier (runner.py + itf.py)
+## Where it fits
+
+Use it for bounded simulation, finding observation witnesses, running named scenarios and replaying concrete traces. It does **not** prove that an invariant holds for every possible execution, and it does not replace a symbolic checker such as Apalache.
+
+- **Data:** Records, tuples, variants, finite sets, lists and maps are supported. Native integers are checked signed 64-bit values and collections have explicit bounds.
+- **Language:** Recursive definitions, temporal properties and order-dependent set folds are outside the native subset.
+- **Replay vs. sampling:** A concrete Quint trace can be checked step by step. A shared random seed alone does not guarantee identical paths across backends: set iteration order can differ.
+
+See the [supported constructs and bounds](docs/supported-subset.md) and [scheduler and cache semantics](docs/semantics-and-caching.md).
+
+## Development
+
+From the checkout with the toolchain configured:
+
+```sh
+python -B -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 
-See detailed documentation in:
-- [`docs/architecture.md`](docs/architecture.md)
-- [`docs/supported-subset.md`](docs/supported-subset.md)
-- [`docs/semantics-and-caching.md`](docs/semantics-and-caching.md)
-
----
-
-## Honest Scope & Limitations
-
-`quint-kova` targets **bounded simulation, observation search, directed `run` tests, and ITF trace replay**. It does **not** replace symbolic model checkers (e.g., Apalache) or temporal logic (`always`/`eventually`).
-
-Known boundaries (all rejected fail-closed before backend selection):
-1. **Signed 64-bit integers (`i64`):** Checked signed arithmetic traps on overflow/division-by-zero; constants outside `[-2^63, 2^63 - 1]` are rejected pre-selection.
-2. **Order-dependent `Set.fold` & `chooseSome`:** Because Quint `Set` iteration order is unspecified, only provably order-independent monoid folds and runtime-checked singletons are accepted.
-3. **Stochastic seed trajectories:** While Squares RNG and `PickCursor` match Quint TS, dynamic `Set` elements are canonically sorted rather than hash-trie ordered, so rare multi-step bugs can hit at different trace counts on a single fixed seed (use multiple spaced counter seeds or larger budgets for mutation checks).
-4. **Recursive `def` and LTL operators:** Rejected pre-selection.
-5. **Deeply nested large value-type maps:** Models with large depth-2/3 `Map<K, Rec<Map, Set>>` state values remain memory-tiny (single-digit MiB RSS) but can incur value-copy overhead in tight helper loops relative to reference-counted interpreters.
-
----
-
-## Running the Test Suite
-
-```bash
-QUINT_BIN=/path/to/quint KOVA_BIN=/path/to/kova_proved \
-  PYTHONPATH=src python3 -B -W error::ResourceWarning -m unittest discover -s tests -v
-```
-
----
-
-## License
-
-[MIT](LICENSE)
+[MIT license](LICENSE).
