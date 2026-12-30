@@ -3127,6 +3127,885 @@ module appMod {
             r_us = cache.run_managed([str(art_us.binary_path), "--max-samples=2", "--max-steps=2"])
             self.assertNotEqual(r_us["rc"], 0, f"{tag} should trap: {r_us['out']}")
 
+    def test_27_zero_copy_inplace_arena_regressions(self) -> None:
+        from quint_kova import emit as emit_mod
+
+        # 27a. Heavy nested-map / large-record pure helpers, leaf-slicing, pass-through,
+        # out-param, in-place fold accumulators (append/prepend/let_val/nested _mut),
+        # fused list_slice/list_tail folds, and height-stratified Arena under ASan/UBSan.
+        heavy_qnt = self._write_temp_qnt(
+            "heavy_zero_copy_arena",
+            """module heavy_zero_copy_arena {
+  type Bucket = { id: int, tags: Set[int], hist: List[int], attrs: int -> int }
+  type Snap = {
+    buckets: int -> Bucket,
+    order: List[Bucket],
+    active: Set[int],
+    scores: int -> int,
+    tick: int,
+  }
+
+  var st: Snap
+
+  pure def bump_bucket(b: Bucket, delta: int): Bucket = {
+    val next_attrs = b.attrs.put(delta, delta * 3)
+    { ...b, tags: b.tags.union(Set(delta)), hist: b.hist.append(delta), attrs: next_attrs }
+  }
+
+  pure def rebuild_order(bm: int -> Bucket, keys_xs: List[int]): List[Bucket] =
+    keys_xs.foldl([], (acc, k) =>
+      if (bm.keys().contains(k)) acc.append(bm.get(k)) else acc
+    )
+
+  pure def prepend_walk(sc: int -> int, seed_k: int): List[int] =
+    range(0, 3).foldl([], (acc, _) => {
+      val cur = if (acc.length() == 0) seed_k else acc.head()
+      val nxt = if (sc.keys().contains(cur)) sc.get(cur) else -1
+      if (nxt < 0) acc else [nxt].concat(acc)
+    })
+
+  pure def slice_sum(xs: List[Bucket], hi: int): int =
+    xs.slice(0, hi).foldl(0, (acc, b) => acc + b.id + b.tags.size())
+
+  pure def tail_count(xs: List[Bucket]): int =
+    if (xs.length() == 0) 0 else xs.tail().foldl(0, (acc, b) => acc + b.hist.length())
+
+  pure def merge_nested(bm: int -> Bucket, xs: List[int]): int -> int =
+    xs.foldl(Map(), (acc, k) =>
+      if (bm.keys().contains(k))
+        bm.get(k).hist.foldl(acc, (inner, t) => inner.put(k * 10 + t, t))
+      else acc
+    )
+
+  // Only reads st.scores and st.tick while passing through st.buckets/st.order/st.active unchanged
+  pure def update_scores_only(s0: Snap, k: int, v: int): Snap =
+    if (s0.tick >= 0) { ...s0, scores: s0.scores.put(k, v), tick: s0.tick + 1 } else s0
+
+  action init = {
+    val b0: Bucket = { id: 1, tags: Set(1), hist: [1], attrs: Map(1 -> 3) }
+    val b1: Bucket = { id: 2, tags: Set(2), hist: [2], attrs: Map(2 -> 6) }
+    st' = {
+      buckets: Map(1 -> b0, 2 -> b1),
+      order: [b0, b1],
+      active: Set(1, 2),
+      scores: Map(1 -> 2, 2 -> 1),
+      tick: 0,
+    }
+  }
+
+  action act_bump = {
+    nondet k = Set(1, 2).oneOf()
+    val bm2 = st.buckets.setBy(k, b => bump_bucket(b, st.tick + 1))
+    val ord2 = rebuild_order(bm2, [1, 2])
+    all {
+      st.tick < 6,
+      st' = { ...st, buckets: bm2, order: ord2, tick: st.tick + 1 },
+    }
+  }
+
+  action act_score_pass_through = {
+    nondet k = Set(1, 2, 3).oneOf()
+    val walk = prepend_walk(st.scores, k)
+    val merged = merge_nested(st.buckets, [1, 2])
+    all {
+      st.tick < 6,
+      walk.length() >= 0,
+      merged.keys().size() >= 0,
+      st' = update_scores_only(st, k, (st.tick + k) % 4),
+    }
+  }
+
+  action act_noop_check = all {
+    slice_sum(st.order, st.order.length()) >= 0,
+    tail_count(st.order) >= 0,
+    st' = st,
+  }
+
+  action step = any { act_bump, act_score_pass_through, act_noop_check }
+
+  val inv_all = and {
+    st.tick >= 0,
+    st.buckets.keys().size() == 2,
+    st.order.length() == 2,
+    slice_sum(st.order, st.order.length()) >= 3,
+    tail_count(st.order) >= 1,
+  }
+
+  run test_heavy_seq = init
+    .then(act_noop_check)
+    .expect(st.tick == 0 and st.order.length() == 2)
+}
+""",
+        )
+        ast_h, _ = cache.typecheck_or_flatten_model(heavy_qnt, self.tc)
+        low_h = lower.lower_typed_ast(ast_h)
+        _, main_src_h, _ = emit_mod.CodeEmitter(low_h).build_sources()
+        self.assertNotIn("var next = s", main_src_h)
+        self.assertIn("struct Arena0", main_src_h)
+        self.assertIn("fn box_ar_", main_src_h)
+        self.assertIn("->helper_", main_src_h)
+        self.assertIn("->eval_fold_", main_src_h)
+        self.assertIn("->prepend_mut(", main_src_h)
+        self.assertIn("_mut(", main_src_h)
+        sh_heavy = runner.run_shadow_one(
+            heavy_qnt,
+            self.tc,
+            cache_dir=self.shared_cache,
+            max_samples=40,
+            max_steps=8,
+            replay_traces=2,
+            verify_sanitizer=True,
+        )
+        self.assertEqual(sh_heavy["overall"], "pass", sh_heavy.get("errors"))
+
+        # 27b. Simultaneous transactional swaps (scalars + large Map/Set/List containers)
+        # and cross-slot functional updates (m1' = m2.put(...), m2' = m1.put(...)).
+        swap_qnt = self._write_temp_qnt(
+            "transactional_swaps",
+            """module transactional_swaps {
+  var a: int
+  var b: int
+  var m1: int -> Set[int]
+  var m2: int -> Set[int]
+  var s1: Set[(int, int)]
+  var s2: Set[(int, int)]
+  var xs1: List[(int, int)]
+  var xs2: List[(int, int)]
+
+  action init = all {
+    a' = 1,
+    b' = 2,
+    m1' = Map(1 -> Set(10)),
+    m2' = Map(2 -> Set(20, 21)),
+    s1' = Set((1, 10)),
+    s2' = Set((2, 20)),
+    xs1' = [(1, 1)],
+    xs2' = [(2, 2), (3, 3)],
+  }
+
+  action swap_all = all {
+    a' = b,
+    b' = a,
+    m1' = m2,
+    m2' = m1,
+    s1' = s2,
+    s2' = s1,
+    xs1' = xs2,
+    xs2' = xs1,
+  }
+
+  action cross_update = all {
+    a' = a + b,
+    b' = a,
+    m1' = m2.put(9, Set(a)),
+    m2' = m1.put(8, Set(b)),
+    s1' = s2.union(Set((a, b))),
+    s2' = s1.exclude(Set((1, 10))),
+    xs1' = xs2.append((a, b)),
+    xs2' = xs1.replaceAt(0, (b, a)),
+  }
+
+  action step = any { swap_all, cross_update }
+
+  val inv_all = and {
+    a >= 1,
+    b >= 1,
+    m1.keys().size() >= 1,
+    m2.keys().size() >= 1,
+    xs1.length() >= 1,
+    xs2.length() >= 1,
+  }
+
+  run test_double_swap = init
+    .then(swap_all)
+    .expect(a == 2 and b == 1 and m1.keys() == Set(2) and m2.keys() == Set(1) and xs1.length() == 2 and xs2.length() == 1)
+    .then(swap_all)
+    .expect(a == 1 and b == 2 and m1.keys() == Set(1) and m2.keys() == Set(2) and xs1.length() == 1 and xs2.length() == 2)
+    .then(cross_update)
+    .expect(a == 3 and b == 1 and m1.keys() == Set(2, 9) and m2.keys() == Set(1, 8) and xs2.head() == (2, 1))
+}
+""",
+        )
+        sh_swap = runner.run_shadow_one(
+            swap_qnt,
+            self.tc,
+            cache_dir=self.shared_cache,
+            max_samples=40,
+            max_steps=6,
+            replay_traces=2,
+            verify_sanitizer=True,
+        )
+        self.assertEqual(sh_swap["overall"], "pass", sh_swap.get("errors"))
+
+        # 27c. Guard-failure non-mutation + chained in-place updates (put.put, setBy,
+        # union.exclude, append.replaceAt) + directed .fail() + backtracking parity.
+        guard_chain_qnt = self._write_temp_qnt(
+            "guard_non_mutation_and_chains",
+            """module guard_non_mutation_and_chains {
+  var mp: int -> Set[int]
+  var bag: Set[int]
+  var log: List[int]
+  var n: int
+
+  pure def heavy_check(m: int -> Set[int], k: int): bool =
+    m.put(k, Set(k, k + 1)).keys().contains(k)
+
+  action init = all {
+    mp' = Map(0 -> Set(0)),
+    bag' = Set(0),
+    log' = [0],
+    n' = 0,
+  }
+
+  // Must NEVER mutate state when trailing guard fails after evaluating container ops.
+  action fail_after_work = all {
+    heavy_check(mp, n + 10),
+    mp.put(99, Set(99)).keys().size() > 0,
+    n > 999,
+    mp' = mp.put(99, Set(99)),
+    bag' = bag.union(Set(99)),
+    log' = log.append(99),
+    n' = n + 100,
+  }
+
+  action chain_mutate = all {
+    n < 6,
+    mp' = mp.put(n + 1, Set(n)).put(n + 2, Set(n + 1)).setBy(0, s => s.union(Set(n + 1))),
+    bag' = bag.union(Set(n + 1, n + 2)).exclude(Set(n)),
+    log' = log.append(n + 1).replaceAt(0, n + 1),
+    n' = n + 1,
+  }
+
+  action step = any { fail_after_work, chain_mutate }
+
+  val inv_all = and {
+    not(mp.keys().contains(99)),
+    not(bag.contains(99)),
+    log.length() == n + 1,
+    log.head() == n,
+    mp.get(0).size() == n + 1,
+  }
+
+  run test_guard_fail = init.then(fail_after_work).fail()
+  run test_backtrack_and_chain = init
+    .then(step)
+    .expect(n == 1 and mp.keys() == Set(0, 1, 2) and bag == Set(1, 2) and log == [1, 1] and not(mp.keys().contains(99)))
+    .then(step)
+    .expect(n == 2 and mp.keys() == Set(0, 1, 2, 3) and bag == Set(2, 3) and log == [2, 1, 2])
+}
+""",
+        )
+        sh_gc = runner.run_shadow_one(
+            guard_chain_qnt,
+            self.tc,
+            cache_dir=self.shared_cache,
+            max_samples=40,
+            max_steps=5,
+            replay_traces=2,
+            verify_sanitizer=True,
+        )
+        self.assertEqual(sh_gc["overall"], "pass", sh_gc.get("errors"))
+
+        # 27d. Eager pass-through panic, lazy untaken compound_ite arm, and fused list_slice trap order.
+        pt_trap = self._write_temp_qnt(
+            "passthrough_eager_trap",
+            """module passthrough_eager_trap {
+  type Pair = { a: int -> int, b: int }
+  var p: Pair
+  pure def keep_a(x: Pair, unused_tag: int): Pair = { ...x, b: x.b + 1 }
+  action init = p' = { a: Map(1 -> 2), b: 0 }
+  action step = p' = keep_a(p, 1 / 0)
+  val inv_all = true
+}
+""",
+        )
+        art_pt = cache.compile_or_fetch(
+            pt_trap, cache.typecheck_or_flatten_model(pt_trap, self.tc)[0], self.tc, cache_dir=self.shared_cache
+        )
+        r_pt = cache.run_managed([str(art_pt.binary_path), "--max-samples=2", "--max-steps=2"])
+        self.assertNotEqual(r_pt["rc"], 0, r_pt["out"])
+        self.assertIn("division by zero", r_pt["out"])
+
+        lazy_cite = self._write_temp_qnt(
+            "lazy_compound_ite_large",
+            """module lazy_compound_ite_large {
+  type BigRec = { m: int -> Set[int], v: int }
+  var r: BigRec
+  pure def pick_rec(cur: BigRec, flag: bool): BigRec =
+    if (flag) { ...cur, v: cur.v + 1 } else { m: cur.m.put(1 / 0, Set(0)), v: 1 / 0 }
+  action init = r' = { m: Map(1 -> Set(1)), v: 0 }
+  action step = r' = pick_rec(r, true)
+  val inv_all = r.v >= 0 and r.m.keys() == Set(1)
+  run test_lazy_cite = init.then(step).expect(r.v == 1)
+}
+""",
+        )
+        sh_lc = runner.run_shadow_one(
+            lazy_cite, self.tc, cache_dir=self.shared_cache, max_samples=10, max_steps=4, replay_traces=1, verify_sanitizer=True
+        )
+        self.assertEqual(sh_lc["overall"], "pass", sh_lc.get("errors"))
+
+        slice_order_trap = self._write_temp_qnt(
+            "slice_fold_trap_order",
+            """module slice_fold_trap_order {
+  var x: int
+  action init = x' = 0
+  action step = x' = [1, 2].slice(0, 99).foldl(1 / 0, (acc, e) => acc + e)
+  val inv_all = true
+}
+""",
+        )
+        art_so = cache.compile_or_fetch(
+            slice_order_trap,
+            cache.typecheck_or_flatten_model(slice_order_trap, self.tc)[0],
+            self.tc,
+            cache_dir=self.shared_cache,
+        )
+        r_so = cache.run_managed([str(art_so.binary_path), "--max-samples=2", "--max-steps=2"])
+        self.assertNotEqual(r_so["rc"], 0, r_so["out"])
+        self.assertIn("slice out of bounds", r_so["out"])
+
+        # 27e. Pass-through-only projection from multi-leaf helper & compound_let must compile
+        # with zero unused-local errors under kova check/build --release.
+        pt_only = self._write_temp_qnt(
+            "passthrough_only_proj",
+            """module passthrough_only_proj {
+  type Wrap = { flag: bool, keep_xs: List[int] }
+  var xs: List[int]
+  var flag: bool
+  pure def wrap_with_const(ys: List[int]): Wrap = { flag: false, keep_xs: ys }
+  pure def project_only_pass(ys: List[int]): Wrap = {
+    val w = wrap_with_const(ys)
+    { flag: ys.length() > 0, keep_xs: w.keep_xs }
+  }
+  action init = all { xs' = [1, 2], flag' = false }
+  action step = {
+    val r = project_only_pass(xs)
+    all { xs' = r.keep_xs, flag' = r.flag }
+  }
+  val inv_all = xs == [1, 2]
+  run test_pt_only = init.then(step).expect(flag and xs == [1, 2])
+}
+""",
+        )
+        sh_pto = runner.run_shadow_one(
+            pt_only, self.tc, cache_dir=self.shared_cache, max_samples=10, max_steps=3, replay_traces=1, verify_sanitizer=True
+        )
+        self.assertEqual(sh_pto["overall"], "pass", sh_pto.get("errors"))
+
+    # ---- 28. Adversarial review regressions (P0-1, P1-1..3, P2-1..4) ----
+
+    def test_28_adversarial_zero_copy_review_regressions(self) -> None:
+        from quint_kova import emit as emit_mod
+        from quint_kova import types as qtypes
+
+        # 28a (P0-1): Projected path Arena stratification — >=256B container computed before pick
+        # loop and CSE-reused inside the loop while leaf action overwrites same container type and
+        # fails on pick 0. Must NOT corrupt outer Arena slot in has_enabled_step / matches_step.
+        p01_qnt = self._write_temp_qnt(
+            "p01_path_arena_strat",
+            """module p01_path_arena_strat {
+  var mp: int -> Set[int]
+  var x: int
+
+  action init = all {
+    mp' = Map(0 -> Set(0)),
+    x' = 0,
+  }
+
+  action pick_after_big = all {
+    mp.put(100, Set(1, 2)).keys().contains(100),
+    nondet k = Set(0, 1).oneOf()
+    all {
+      mp.put(100, Set(1, 2)).keys().contains(100),
+      mp.put(100, Set(1, 2)).get(100) == Set(1, 2),
+      nondet j = Set(10, 20).oneOf()
+      all {
+        mp.put(200, Set(9)).keys().contains(200),
+        k == 1,
+        j == 20,
+        x < 40,
+        x' = x + j,
+        mp' = mp.put(x + 1, Set(j)),
+      }
+    }
+  }
+
+  action step = pick_after_big
+
+  val inv_all = x >= 0 and x <= 40
+
+  run test_p01_steps = init
+    .then(step)
+    .expect(x == 20 and mp.get(1) == Set(20))
+    .then(step)
+    .expect(x == 40 and mp.get(21) == Set(20))
+
+  run test_p01_deadlock = init.then(step).then(step).then(step).fail()
+}
+""",
+        )
+        low_p01 = lower.lower_typed_ast(cache.typecheck_or_flatten_model(p01_qnt, self.tc)[0])
+        _, main_p01, _ = emit_mod.CodeEmitter(low_p01).build_sources()
+        self.assertIn("mut ar.sub", main_p01, "expected projected path fn to pass sub-arena to leaf act")
+        self.assertNotIn("__AR_", main_p01, "unresolved arena placeholder in emitted Kova")
+        sh_p01 = runner.run_shadow_one(
+            p01_qnt,
+            self.tc,
+            cache_dir=self.shared_cache,
+            max_samples=25,
+            max_steps=2,
+            replay_traces=2,
+            verify_sanitizer=True,
+        )
+        self.assertEqual(sh_p01["overall"], "pass", sh_p01.get("errors"))
+
+        # Verify has_enabled_step via --expect-terminal on non-terminal vs terminal trace!
+        art_p01 = cache.compile_or_fetch(
+            p01_qnt, cache.typecheck_or_flatten_model(p01_qnt, self.tc)[0], self.tc, cache_dir=self.shared_cache
+        )
+        # Slot order: s0 = mp (Map(0 -> Set(0))), s1 = x (0) -> 1-state trace at init is NON-terminal.
+        tok_nonterm_p01 = p01_qnt.parent / "p01_nonterm.tok"
+        tok_nonterm_p01.write_text("1\n1 0 1 0\n0\n", "utf-8")
+        r_nt = cache.run_managed([str(art_p01.binary_path), f"--replay={tok_nonterm_p01}", "--expect-terminal"])
+        self.assertNotEqual(r_nt["rc"], 0, r_nt["out"])
+        self.assertIn("expected terminal state", r_nt["out"])
+        # 3-state full trace ending at x == 40 IS genuinely terminal (matches_step x2 + has_enabled_step == false).
+        tok_term_p01 = p01_qnt.parent / "p01_term.tok"
+        tok_term_p01.write_text(
+            "3\n"
+            "1 0 1 0\n0\n"
+            "2 0 1 0 1 1 20\n20\n"
+            "3 0 1 0 1 1 20 21 1 20\n40\n",
+            "utf-8",
+        )
+        r_t = cache.run_managed([str(art_p01.binary_path), f"--replay={tok_term_p01}", "--expect-terminal"])
+        self.assertEqual(r_t["rc"], 0, r_t["out"])
+        self.assertIn("REPLAY OK", r_t["out"])
+
+        # Path-only Arena edge case (leaf_h is None, path_h == 0): only a fail_action branch guard allocates >=256B.
+        p01_path_only = self._write_temp_qnt(
+            "p01_path_only_arena",
+            """module p01_path_only_arena {
+  var mp: int -> Set[int]
+  var x: int
+  action init = all { mp' = Map(), x' = 0 }
+  action step = all {
+    x < 2,
+    x' = x + 1,
+    mp' = mp,
+  }
+  action disabled_big =
+    if (mp.put(9, Set(9)).keys().contains(999)) all { x' = x, mp' = mp }
+    else all { false, x' = x, mp' = mp }
+  val inv_all = x <= 2
+  run test_path_only = init.then(step).expect(x == 1).then(step).expect(x == 2)
+  run test_path_only_fail = init.then(disabled_big.fail())
+}
+""",
+        )
+        low_po = lower.lower_typed_ast(cache.typecheck_or_flatten_model(p01_path_only, self.tc)[0])
+        _, main_po, _ = emit_mod.CodeEmitter(low_po).build_sources()
+        self.assertIn("struct Arena0", main_po)
+        self.assertNotIn("struct Arena1", main_po)
+        self.assertIn("step_sim(_: mut Rng)", main_po)
+        self.assertNotIn("__AR_", main_po)
+        sh_po = runner.run_shadow_one(
+            p01_path_only,
+            self.tc,
+            cache_dir=self.shared_cache,
+            max_samples=15,
+            max_steps=2,
+            replay_traces=1,
+            verify_sanitizer=True,
+        )
+        self.assertEqual(sh_po["overall"], "pass", sh_po.get("errors"))
+
+        # 28b (P1-1): Fold ite updating acc in-place on one branch and returning acc via
+        # pass-through helper AND via compound_ite on other branches (no self-borrow copy_live_into).
+        p11_qnt = self._write_temp_qnt(
+            "p11_fold_self_passthrough",
+            """module p11_fold_self_passthrough {
+  type Wrap = { m: int -> Set[int], tag: int }
+  var mp: int -> Set[int]
+
+  pure def pass_wrap(w: Wrap, d: int): Wrap = { ...w, tag: w.tag + d }
+
+  action init = mp' = Map(0 -> Set(0))
+  action step = mp' = [1, 2, 3, 4].foldl(mp, (acc, k) =>
+    if (k == 1) acc.put(k, Set(k))
+    else if (k == 2) pass_wrap({ m: acc, tag: k }, 1).m
+    else (if (k == 3) { m: acc, tag: 10 } else { m: acc, tag: 20 }).m
+  )
+  val inv_all = mp.keys() == Set(0) or mp.keys() == Set(0, 1)
+  run test_p11 = init.then(step).expect(mp.keys() == Set(0, 1) and mp.get(1) == Set(1))
+}
+""",
+        )
+        low_p11 = lower.lower_typed_ast(cache.typecheck_or_flatten_model(p11_qnt, self.tc)[0])
+        _, main_p11, _ = emit_mod.CodeEmitter(low_p11).build_sources()
+        self.assertNotIn("(out).copy_live_into(mut out)", main_p11)
+        sh_p11 = runner.run_shadow_one(
+            p11_qnt, self.tc, cache_dir=self.shared_cache, max_samples=15, max_steps=3, replay_traces=1, verify_sanitizer=True
+        )
+        self.assertEqual(sh_p11["overall"], "pass", sh_p11.get("errors"))
+
+        # 28c (P1-2): Nested no-op folds must NOT emit unmutated `out: mut T` warning/error.
+        p12_qnt = self._write_temp_qnt(
+            "p12_nested_noop_fold",
+            """module p12_nested_noop_fold {
+  var mp: int -> Set[int]
+  action init = mp' = Map(1 -> Set(1))
+  action step = all {
+    mp' = [1, 2].foldl(Map(1 -> Set(1)), (acc, x) =>
+      [3, 4].foldl(
+        [5].foldl(acc, (inner, _) => inner),
+        (inner2, y) => if (x + y > 0) inner2 else inner2
+      )
+    )
+  }
+  val inv_all = mp == Map(1 -> Set(1))
+  run test_p12 = init.then(step).expect(mp == Map(1 -> Set(1)))
+}
+""",
+        )
+        sh_p12 = runner.run_shadow_one(
+            p12_qnt, self.tc, cache_dir=self.shared_cache, max_samples=10, max_steps=3, replay_traces=1, verify_sanitizer=True
+        )
+        self.assertEqual(sh_p12["overall"], "pass", sh_p12.get("errors"))
+
+        # 28d (P1-3): Trap-ordering preservation across all 3 subcases.
+        bounds_cap2 = {"set_cap": 2, "list_cap": 2, "map_cap": 2, "nested_map_cap": 2, "inner_set_cap": 2, "inner_list_cap": 2}
+        trap_cases = [
+            (
+                "p13a_set_union_lit_at_cap",
+                """module p13a_set_union_lit_at_cap {
+  var st: Set[int]
+  action init = st' = Set(1, 2)
+  action step = st' = st.union(Set(999, 1 / 0))
+  val inv_all = true
+}
+""",
+                bounds_cap2,
+                "division by zero",
+            ),
+            (
+                "p13a_set_union_fold_at_cap",
+                """module p13a_set_union_fold_at_cap {
+  var st: Set[int]
+  action init = st' = Set(1, 2)
+  action step = st' = [1].foldl(st, (acc, _) => acc.union(Set(999, 1 / 0)))
+  val inv_all = true
+}
+""",
+                bounds_cap2,
+                "division by zero",
+            ),
+            (
+                "p13a_set_union_lhs_traps_chain",
+                """module p13a_set_union_lhs_traps_chain {
+  var st: Set[int]
+  action init = st' = Set(1, 2)
+  action step = st' = Set(1 / 0).union(st.union(Set(999)))
+  val inv_all = true
+}
+""",
+                bounds_cap2,
+                "division by zero",
+            ),
+            (
+                "p13b_list_append_big_row_at_cap",
+                """module p13b_list_append_big_row_at_cap {
+  type BigRow = { a: int, m: int -> int, s: Set[int], xs: List[int] }
+  var xs: List[BigRow]
+  action init = xs' = [
+    { a: 1, m: Map(1 -> 1), s: Set(1), xs: [1] },
+    { a: 2, m: Map(2 -> 2), s: Set(2), xs: [2] },
+  ]
+  action step = xs' = [1].foldl(xs, (acc, _) => acc.append({ a: 1 / 0, m: Map(3 -> 3), s: Set(3), xs: [3] }))
+  val inv_all = true
+}
+""",
+                bounds_cap2,
+                "division by zero",
+            ),
+            (
+                "p13b_list_append_into_big_row_at_cap",
+                """module p13b_list_append_into_big_row_at_cap {
+  type BigRow = { a: int, m: int -> int, s: Set[int], xs: List[int] }
+  var xs: List[BigRow]
+  var ys: List[BigRow]
+  action init = all {
+    xs' = [
+      { a: 1, m: Map(1 -> 1), s: Set(1), xs: [1] },
+      { a: 2, m: Map(2 -> 2), s: Set(2), xs: [2] },
+    ],
+    ys' = [],
+  }
+  action step = all {
+    xs' = xs,
+    ys' = xs.append({ a: 1 / 0, m: Map(3 -> 3), s: Set(3), xs: [3] }),
+  }
+  val inv_all = true
+}
+""",
+                bounds_cap2,
+                "division by zero",
+            ),
+            (
+                "p13c_replace_at_then_div_zero",
+                """module p13c_replace_at_then_div_zero {
+  var xs: List[int]
+  action init = xs' = [10, 20]
+  action step = xs' = xs.replaceAt(99, 20).append(1 / 0)
+  val inv_all = true
+}
+""",
+                None,
+                "replaceAt out of bounds",
+            ),
+            (
+                "p13c_map_set_missing_then_div_zero",
+                """module p13c_map_set_missing_then_div_zero {
+  var mp: int -> int
+  action init = mp' = Map(1 -> 10)
+  action step = mp' = mp.set(999, 0).put(1, 1 / 0)
+  val inv_all = true
+}
+""",
+                None,
+                "map set on missing key",
+            ),
+            (
+                "p13c_deferred_slot_trap_before_later_slot",
+                """module p13c_deferred_slot_trap_before_later_slot {
+  var xs: List[int]
+  var ys: List[int]
+  action init = all { xs' = [10], ys' = [20] }
+  action step = all {
+    xs' = xs.replaceAt(99, 20),
+    ys' = xs.append(1 / 0),
+  }
+  val inv_all = true
+}
+""",
+                None,
+                "replaceAt out of bounds",
+            ),
+        ]
+        for label, src, bnds, expected_err in trap_cases:
+            with self.subTest(p13=label):
+                p = self._write_temp_qnt(label, src)
+                art = cache.compile_or_fetch(
+                    p,
+                    cache.typecheck_or_flatten_model(p, self.tc)[0],
+                    self.tc,
+                    cache_dir=self.shared_cache,
+                    bounds=bnds,
+                )
+                r = cache.run_managed([str(art.binary_path), "--max-samples=2", "--max-steps=2"])
+                self.assertNotEqual(r["rc"], 0, f"{label} did not trap: {r['out']}")
+                self.assertIn(expected_err, r["out"], f"{label} wrong trap order: {r['out']}")
+
+        # 28e (P2-1): Shared deep ite DAG inside _emit_into must respect MAX_EMIT_EXPR_VISITS.
+        dag_depth = 20
+        dag_lets = "\n".join(
+            f"    val m{i} = if (k == {i}) m{i - 1} else m{i - 1}" for i in range(1, dag_depth + 1)
+        )
+        p21_qnt = self._write_temp_qnt(
+            "p21_deep_ite_into_guard",
+            f"""module p21_deep_ite_into_guard {{
+  var mp: int -> Set[int]
+  var k: int
+  action init = all {{ mp' = Map(0 -> Set(0)), k' = 0 }}
+  action step = {{
+    val m0 = mp
+{dag_lets}
+    all {{ mp' = m{dag_depth}, k' = k + 1 }}
+  }}
+  val inv_all = true
+}}
+""",
+        )
+        # Note: identical arms may be folded by lowerer, so test direct Expr DAG against _emit_into & _emit_compound_into!
+        low_base = lower.lower_typed_ast(cache.typecheck_or_flatten_model(p21_qnt, self.tc)[0])
+        em_guard = emit_mod.CodeEmitter(low_base)
+        em_guard._reset_ctx(arena_active=True)
+        big_map_t = qtypes.MapT(qtypes.INT_T, qtypes.SetT(qtypes.INT_T))
+        cur_e = qtypes.Expr(big_map_t, "map_empty", ())
+        cond_e = qtypes.Expr(qtypes.BOOL_T, "const", (1,))
+        for d in range(18):
+            other_e = qtypes.Expr(
+                big_map_t,
+                "map_put",
+                (cur_e, (qtypes.Expr(qtypes.INT_T, "const", (d,)),), (qtypes.Expr(qtypes.SetT(qtypes.INT_T), "set_empty", ()),)),
+            )
+            cur_e = qtypes.Expr(big_map_t, "ite", (cond_e, cur_e, other_e))
+        with self.assertRaises(Unsupported) as cm_into:
+            em_guard._emit_into("dst", big_map_t, cur_e, [], 1, "s")
+        self.assertIn("exceeds safe bound", str(cm_into.exception))
+
+        em_guard2 = emit_mod.CodeEmitter(low_base)
+        em_guard2._reset_ctx(arena_active=True)
+        rec_t = qtypes.RecT((("a", big_map_t), ("b", qtypes.INT_T)))
+        cur_c0 = qtypes.Expr(big_map_t, "map_empty", ())
+        cur_c1 = qtypes.Expr(qtypes.INT_T, "const", (0,))
+        for d in range(18):
+            other_c0 = qtypes.Expr(
+                big_map_t,
+                "map_put",
+                (cur_c0, (qtypes.Expr(qtypes.INT_T, "const", (d,)),), (qtypes.Expr(qtypes.SetT(qtypes.INT_T), "set_empty", ()),)),
+            )
+            cite = qtypes.Expr(
+                qtypes.CompoundRefT(rec_t),
+                "compound_ite",
+                (
+                    cond_e,
+                    (cur_c0, qtypes.Expr(qtypes.INT_T, "const", (d,))),
+                    (other_c0, qtypes.Expr(qtypes.INT_T, "const", (d + 1,))),
+                ),
+            )
+            cur_c0 = qtypes.Expr(big_map_t, "compound_get", (cite, 0))
+            cur_c1 = qtypes.Expr(qtypes.INT_T, "compound_get", (cite, 1))
+        with self.assertRaises(Unsupported) as cm_comp:
+            em_guard2._emit_compound_into("dst", rec_t, (cur_c0, cur_c1), {}, (0, 1), [], 1, "s")
+        self.assertIn("exceeds safe bound", str(cm_comp.exception))
+
+        # 28f (P2-2): is_init with all-zero assignments (including synthetic guard reading slot)
+        # must still mutate `s` so Kova never warns about unmutated `s: mut State`.
+        p22_qnt = self._write_temp_qnt(
+            "p22_init_all_zero",
+            """module p22_init_all_zero {
+  var x: int
+  var mp: int -> Set[int]
+  action init = all {
+    1 == 1,
+    x' = 0,
+    mp' = Map(),
+  }
+  action step = all {
+    x' = x + 1,
+    mp' = mp,
+  }
+  val inv_all = x >= 0
+  run test_p22 = init.then(step).expect(x == 1 and mp == Map())
+}
+""",
+        )
+        low_p22 = lower.lower_typed_ast(cache.typecheck_or_flatten_model(p22_qnt, self.tc)[0])
+        em_p22 = emit_mod.CodeEmitter(low_p22)
+        slot0 = low_p22.slots[0]
+        synth_init_plan = qtypes.Plan(
+            steps=(("guard", qtypes.Expr(qtypes.BOOL_T, "eq", (qtypes.Expr(slot0.ty, "slot", (slot0,)), qtypes.Expr(qtypes.INT_T, "const", (0,))))),),
+            assigns=low_p22.init_tree.plans[0].assigns,
+        )
+        p22_buf: list[str] = []
+        em_p22._emit_leaf_plan_fn("synth_init_act", synth_init_plan, 0, False, True, p22_buf)
+        self.assertIn("s.s0 = 0", "\n".join(p22_buf))
+        sh_p22 = runner.run_shadow_one(
+            p22_qnt, self.tc, cache_dir=self.shared_cache, max_samples=10, max_steps=3, replay_traces=1, verify_sanitizer=True
+        )
+        self.assertEqual(sh_p22["overall"], "pass", sh_p22.get("errors"))
+
+        # 28g (P2-3): Empty pure target >=256B in compound_ite + pass-through let_val arg without double-eval.
+        p23_qnt = self._write_temp_qnt(
+            "p23_empty_pure_and_pt_let",
+            """module p23_empty_pure_and_pt_let {
+  type BoxRec = { m: int -> Set[int], v: int }
+  var mp: int -> Set[int]
+  var n: int
+
+  pure def keep_m(r: BoxRec): BoxRec = { ...r, v: r.v + 1 }
+
+  pure def empty_both(flag: bool): BoxRec =
+    if (flag) { m: Map(), v: 1 } else { m: Map(), v: 2 }
+
+  action init = all { mp' = Map(0 -> Set(0)), n' = 0 }
+  action step = {
+    val r1 = keep_m({
+      m: {
+        val t = mp.put(n + 1, Set(n))
+        t
+      },
+      v: n,
+    })
+    val r2 = empty_both(n % 2 == 0)
+    all {
+      mp' = if (r1.m.keys().size() > 0) r1.m else r2.m,
+      n' = r1.v + r2.v,
+    }
+  }
+  val inv_all = n >= 0 and mp.keys().contains(0)
+  run test_p23 = init.then(step).expect(n == 2 and mp.keys() == Set(0, 1))
+}
+""",
+        )
+        low_p23 = lower.lower_typed_ast(cache.typecheck_or_flatten_model(p23_qnt, self.tc)[0])
+        _, main_p23, _ = emit_mod.CodeEmitter(low_p23).build_sources()
+        step_act_idx = main_p23.index("->step_act_0(")
+        step_act_end = main_p23.index("\n}\n", step_act_idx)
+        step_act_src = main_p23[step_act_idx:step_act_end]
+        self.assertEqual(step_act_src.count("put_row_mut"), 1, f"pass-through let_val double-evaluated:\n{step_act_src}")
+        self.assertNotIn("empty_map0()", step_act_src, f"empty pure target allocated stack empty_map0():\n{step_act_src}")
+        sh_p23 = runner.run_shadow_one(
+            p23_qnt, self.tc, cache_dir=self.shared_cache, max_samples=15, max_steps=4, replay_traces=1, verify_sanitizer=True
+        )
+        self.assertEqual(sh_p23["overall"], "pass", sh_p23.get("errors"))
+
+        # 28h (P2-4): _args_alias_dst conservatively treats dynamic sibling indices as aliasing.
+        self.assertTrue(emit_mod.CodeEmitter._args_alias_dst("a.items[i]", ["a.items[j]"]))
+        self.assertTrue(emit_mod.CodeEmitter._args_alias_dst("a.items[i].c0", ["a.items[j]"]))
+        self.assertFalse(emit_mod.CodeEmitter._args_alias_dst("a.items[i]", ["b.items[j]"]))
+
+        # 28i (R2 P1): Unread pass-through let_val returning a stable field/index ref must not emit unused locals.
+        p23_unused_qnt = self._write_temp_qnt(
+            "p23_pt_let_stable_ref_unused",
+            """module p23_pt_let_stable_ref_unused {
+  type SmallRec = { a: int, b: int }
+  type WideRec = { a: int, b: int, c: int, d: int, e: int }
+  type PairSmall = { tag: int, val_a: int }
+  type PairWide = { tag: int, big: int -> Set[int], val_a: int }
+  var ms: int -> SmallRec
+  var mw: int -> WideRec
+  var bm: int -> Set[int]
+  var x: int
+
+  pure def keep_small(p: PairSmall): PairSmall = { tag: p.tag + 1, val_a: p.val_a }
+  pure def keep_wide(p: PairWide): PairWide = { tag: p.tag + 1, big: p.big.put(p.tag, Set(p.tag)), val_a: p.val_a }
+
+  action init = all {
+    ms' = Map(1 -> { a: 10, b: 20 }, 2 -> { a: 30, b: 40 }),
+    mw' = Map(1 -> { a: 100, b: 2, c: 3, d: 4, e: 5 }, 2 -> { a: 200, b: 2, c: 3, d: 4, e: 5 }),
+    bm' = Map(),
+    x' = 0,
+  }
+  action step = {
+    val t1 = keep_small({ tag: x, val_a: { val k = (x % 2) + 1; ms.get(k).a } }).tag
+    val t2 = keep_small({ tag: t1, val_a: { val k = (x % 2) + 1; mw.get(k).a } }).tag
+    val w = keep_wide({ tag: t2, big: bm, val_a: { val k = (x % 2) + 1; ms.get(k).a } })
+    all {
+      ms' = ms,
+      mw' = mw,
+      bm' = w.big,
+      x' = w.tag,
+    }
+  }
+  val inv_all = x >= 0
+  run test_p23_stable_ref = init.then(step).expect(x == 3 and bm.keys() == Set(2))
+}
+""",
+        )
+        sh_p23_u = runner.run_shadow_one(
+            p23_unused_qnt,
+            self.tc,
+            cache_dir=self.shared_cache,
+            max_samples=15,
+            max_steps=4,
+            replay_traces=1,
+            verify_sanitizer=True,
+        )
+        self.assertEqual(sh_p23_u["overall"], "pass", sh_p23_u.get("errors"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

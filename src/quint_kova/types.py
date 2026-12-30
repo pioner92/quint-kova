@@ -580,6 +580,20 @@ class TypeRegistry:
             return info.small_type
         return info.kova_type
 
+    def leaf_bytes(self, lf: LeafT) -> int:
+        if isinstance(lf, ScalarT):
+            return 8
+        return self.register_container(lf).top_bytes
+
+    def leaves_bytes(self, leaves: Sequence[LeafT]) -> int:
+        return sum(self.leaf_bytes(lf) for lf in leaves)
+
+    def val_bytes(self, t: ValT) -> int:
+        leaves = val_leaves(t)
+        if not leaves:
+            return 8
+        return self.leaves_bytes(leaves)
+
 
 # ---- Expression IR & Structural Values ----
 

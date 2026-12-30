@@ -5,8 +5,8 @@ models into native Kova binaries while keeping official Quint as the canonical
 parser, typechecker, flattener, and shadow-mode oracle.
 """
 
-__version__ = "0.4.0"
-LOWERING_VERSION = "0.4.0"
+__version__ = "0.4.1"
+LOWERING_VERSION = "0.4.1"
 SEMANTICS_VERSION = "quint-kova-sem-v3"
 CACHE_SCHEMA_VERSION = "quint-kova-cache-v2"
 EVIDENCE_SCHEMA_VERSION = "quint-kova-evidence-v2"

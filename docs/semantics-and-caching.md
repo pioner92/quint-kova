@@ -28,7 +28,7 @@
 Every cache entry under `<cache_dir>/entries/<sha256>/` (`manifest.json`, `meta.json`, `model_bin`) is keyed by:
 - Exact source file + full transitive `.qnt` import closure SHA-256 (lexed with comment/string awareness and TOCTOU-verified after typecheck/flatten)
 - Quint CLI version + package/typechecker/flattener JS SHA-256
-- Lowering version (`0.4.0`), semantics version (`quint-kova-sem-v3`), cache schema version (`quint-kova-cache-v2`), and SHA-256 of every `.py` and `.mjs` source file in `src/quint_kova/`
+- Lowering version (`0.4.1`), semantics version (`quint-kova-sem-v3`), cache schema version (`quint-kova-cache-v2`), and SHA-256 of every `.py` and `.mjs` source file in `src/quint_kova/`
 - `main_module`, `invariant_name`, `observations`, `test_match`, `scheduler`, `retain_imported_runs`, and normalized container/plan bounds
 - Kova compiler binary SHA-256, version string, compile profile (`default`/`release`/`sanitize`), extra compiler flags, compiler environment fingerprint (`CC`, `CFLAGS`, `LDFLAGS`, `SDKROOT`, `KOVA_*`), and host OS/architecture
 
