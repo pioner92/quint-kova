@@ -5,9 +5,9 @@ models into native Kova binaries while keeping official Quint as the canonical
 parser, typechecker, flattener, and shadow-mode oracle.
 """
 
-__version__ = "0.4.1"
-LOWERING_VERSION = "0.4.1"
-SEMANTICS_VERSION = "quint-kova-sem-v3"
+__version__ = "0.5.0"
+LOWERING_VERSION = "0.5.0"
+SEMANTICS_VERSION = "quint-kova-sem-v4"
 CACHE_SCHEMA_VERSION = "quint-kova-cache-v2"
 EVIDENCE_SCHEMA_VERSION = "quint-kova-evidence-v2"
 
@@ -23,3 +23,5 @@ DEFAULT_MAX_DEADLOCK_RETRIES = 10000
 
 I64_MIN = -(1 << 63)
 I64_MAX = (1 << 63) - 1
+I128_MIN = -(1 << 127)
+I128_MAX = (1 << 127) - 1

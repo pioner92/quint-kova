@@ -551,6 +551,9 @@ def compute_cache_key(
     test_match: str = "^test_",
     scheduler: str = "hierarchical",
     retain_imported_runs: bool = False,
+    set_fold_order: str = "strict",
+    include_tests: bool = True,
+    int_width: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
     b = _normalize_bounds(bounds)
     closure = source_closure if source_closure is not None else collect_source_closure(model_path)
@@ -564,6 +567,9 @@ def compute_cache_key(
         "test_match": test_match,
         "scheduler": scheduler,
         "retain_imported_runs": retain_imported_runs,
+        "set_fold_order": set_fold_order,
+        "include_tests": include_tests,
+        "int_width": int_width,
         "compile_profile": compile_profile,
         "extra_kova_flags": list(extra_kova_flags),
         "bounds": b,
@@ -621,6 +627,9 @@ def try_fetch_cached(
     test_match: str = "^test_",
     scheduler: str = "hierarchical",
     retain_imported_runs: bool = False,
+    set_fold_order: str = "strict",
+    include_tests: bool = True,
+    int_width: int | None = None,
 ) -> CompiledArtifact | None:
     ensure_cache_dir(cache_dir)
     b = _normalize_bounds(bounds)
@@ -636,6 +645,9 @@ def try_fetch_cached(
         test_match=test_match,
         scheduler=scheduler,
         retain_imported_runs=retain_imported_runs,
+        set_fold_order=set_fold_order,
+        include_tests=include_tests,
+        int_width=int_width,
     )
     entry_dir = cache_dir / "entries" / cache_key
     if not entry_dir.is_dir():
@@ -668,6 +680,9 @@ def compile_or_fetch(
     test_match: str = "^test_",
     scheduler: str = "hierarchical",
     retain_imported_runs: bool = False,
+    set_fold_order: str = "strict",
+    include_tests: bool = True,
+    int_width: int | None = None,
 ) -> CompiledArtifact:
     """Lower, compile, and atomically publish the native Kova binary for a typed/flattened Quint AST."""
     ensure_cache_dir(cache_dir)
@@ -680,6 +695,9 @@ def compile_or_fetch(
         set_cap=b["set_cap"],
         observations=observations,
         test_match=test_match,
+        set_fold_order=set_fold_order,
+        include_tests=include_tests,
+        int_width=int_width,
     )
     lower_ms = (time.perf_counter_ns() - t_lower0) / 1e6
 
@@ -700,6 +718,9 @@ def compile_or_fetch(
         test_match=test_match,
         scheduler=scheduler,
         retain_imported_runs=retain_imported_runs,
+        set_fold_order=set_fold_order,
+        include_tests=include_tests,
+        int_width=int_width,
     )
     entry_dir = cache_dir / "entries" / cache_key
     lock_path = cache_dir / "locks" / f"{cache_key}.lock"
@@ -994,6 +1015,9 @@ def fetch_or_build_model(
     scheduler: str = "hierarchical",
     retain_imported_runs: bool = False,
     run_kova_tests: bool = False,
+    set_fold_order: str = "strict",
+    include_tests: bool = True,
+    int_width: int | None = None,
 ) -> tuple[CompiledArtifact, float]:
     """Lock-deduplicated cold build / lock-free warm fetch."""
     b = _normalize_bounds(bounds)
@@ -1011,6 +1035,9 @@ def fetch_or_build_model(
             test_match=test_match,
             scheduler=scheduler,
             retain_imported_runs=retain_imported_runs,
+            set_fold_order=set_fold_order,
+            include_tests=include_tests,
+            int_width=int_width,
         )
         if hit is not None:
             return hit, 0.0
@@ -1028,6 +1055,9 @@ def fetch_or_build_model(
         test_match=test_match,
         scheduler=scheduler,
         retain_imported_runs=retain_imported_runs,
+        set_fold_order=set_fold_order,
+        include_tests=include_tests,
+        int_width=int_width,
     )
     tc_lock = cache_dir / "locks" / f"{cache_key}.tc.lock"
     with tc_lock.open("a+b") as lf:
@@ -1047,6 +1077,9 @@ def fetch_or_build_model(
                     test_match=test_match,
                     scheduler=scheduler,
                     retain_imported_runs=retain_imported_runs,
+                    set_fold_order=set_fold_order,
+                    include_tests=include_tests,
+                    int_width=int_width,
                 )
                 if hit2 is not None:
                     return hit2, 0.0
@@ -1074,6 +1107,9 @@ def fetch_or_build_model(
                 test_match=test_match,
                 scheduler=scheduler,
                 retain_imported_runs=retain_imported_runs,
+                set_fold_order=set_fold_order,
+                include_tests=include_tests,
+                int_width=int_width,
             )
             return art, tc_stats["wall_ms"]
         finally:

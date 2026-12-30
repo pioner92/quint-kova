@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import threading
 from typing import Any, Sequence, Union
 
 from . import (
@@ -371,11 +372,14 @@ class TypeRegistry:
         inner_set_cap: int = DEFAULT_INNER_SET_CAP,
         inner_list_cap: int = DEFAULT_INNER_LIST_CAP,
         max_container_bytes: int = DEFAULT_MAX_CONTAINER_BYTES,
+        int_width: int = 64,
     ) -> None:
         if inner_set_cap > set_cap:
             raise ValueError(f"inner_set_cap ({inner_set_cap}) must be <= set_cap ({set_cap})")
         if inner_list_cap > list_cap:
             raise ValueError(f"inner_list_cap ({inner_list_cap}) must be <= list_cap ({list_cap})")
+        if int_width not in (64, 128):
+            raise ValueError(f"unsupported int_width: {int_width}")
         self.set_cap = set_cap
         self.list_cap = list_cap
         self.map_cap = map_cap
@@ -383,6 +387,7 @@ class TypeRegistry:
         self.inner_set_cap = inner_set_cap
         self.inner_list_cap = inner_list_cap
         self.max_container_bytes = max_container_bytes
+        self.int_width = int_width
 
         self.by_type: dict[LeafT, ContainerInfo] = {}
         self.by_cid: dict[str, ContainerInfo] = {}
@@ -393,9 +398,12 @@ class TypeRegistry:
         self.comp_by_type: dict[ValT, CompoundInfo] = {}
         self.comp_order: list[CompoundInfo] = []
 
+    def is_int128(self, t: ExprT | ValT | None) -> bool:
+        return self.int_width == 128 and isinstance(t, ScalarT) and t.kind == "int"
+
     def _leaf_embedded_bytes(self, lf: LeafT) -> int:
         if isinstance(lf, ScalarT):
-            return 8
+            return 16 if self.is_int128(lf) else 8
         info = self.by_type[lf]
         return info.inner_bytes
 
@@ -498,8 +506,9 @@ class TypeRegistry:
                     inner_cap = _pick_cap(iceil, [32, 16, 8, 4, 2], row_bytes, inner_field_budget, floor=shallow_floor)
             else:
                 ceil = min(self.list_cap, self.nested_map_cap)
+                eff_budget = max(budget, 98304) if (depth == 2 and budget >= DEFAULT_MAX_CONTAINER_BYTES) else budget
                 dfloor = shallow_floor if depth == 1 else 2
-                top_cap = _pick_cap(ceil, [32, 16, 8, 4, 2], row_bytes, budget, floor=dfloor)
+                top_cap = _pick_cap(ceil, [32, 16, 8, 4, 2], row_bytes, eff_budget, floor=dfloor)
                 iceil = min(top_cap, self.inner_list_cap, 16)
                 inner_cap = _pick_cap(iceil, [16, 8, 4, 2], row_bytes, inner_field_budget, floor=dfloor)
         else:
@@ -566,14 +575,14 @@ class TypeRegistry:
 
     def kova_type(self, t: ExprT) -> str:
         if isinstance(t, ScalarT):
-            return "i64"
+            return "Qint128" if self.is_int128(t) else "i64"
         if isinstance(t, CompoundRefT):
             return self.register_compound(t.schema).kova_type
         return self.register_container(t).kova_type
 
     def kova_embedded_type(self, lf: LeafT) -> str:
         if isinstance(lf, ScalarT):
-            return "i64"
+            return "Qint128" if self.is_int128(lf) else "i64"
         info = self.register_container(lf)
         if info.has_small:
             self.small_needed.add(info.cid)
@@ -582,7 +591,7 @@ class TypeRegistry:
 
     def leaf_bytes(self, lf: LeafT) -> int:
         if isinstance(lf, ScalarT):
-            return 8
+            return 16 if self.is_int128(lf) else 8
         return self.register_container(lf).top_bytes
 
     def leaves_bytes(self, leaves: Sequence[LeafT]) -> int:
@@ -748,6 +757,7 @@ class ClosureVal:
     lam: dict[str, Any]
     env: tuple[tuple[str, "Val"], ...]
     is_action: bool = False
+    lexical_defs: frozenset[str] = frozenset()
 
 
 Val = Union[Expr, dict[str, "Val"], TupVal, SumVal, ClosureVal]
@@ -809,8 +819,72 @@ def types_compatible(a: Val, b: Val) -> bool:
     return unify_val_type(type_of_val(a), type_of_val(b)) is not None
 
 
+_PROBE_TLS = threading.local()
+
+
+def in_fold_probe() -> bool:
+    return bool(getattr(_PROBE_TLS, "active", False))
+
+
+def set_in_fold_probe(val: bool) -> bool:
+    prev = in_fold_probe()
+    _PROBE_TLS.active = val
+    return prev
+
+
+def _coerce_shared_compound_ref(val: Val, target_ty: ValT) -> Val | None:
+    """If all leaves of val project 0..k-1 from one CompoundRefT row_e, coerce row_e once."""
+    lps = [e for _, e in leaf_paths(val)]
+    if not lps:
+        return None
+    op0 = lps[0].op
+    if op0 not in ("list_nth_leaf", "list_head_leaf", "set_at_leaf", "map_get_leaf"):
+        return None
+    row_e = lps[0].args[0]
+    if not (isinstance(row_e, Expr) and isinstance(row_e.ty, CompoundRefT)):
+        return None
+    if len(lps) != len(val_leaves(row_e.ty.schema)):
+        return None
+    for i, e in enumerate(lps):
+        if e.op != op0 or e.args[0] is not row_e or int(e.args[1]) != i:
+            return None
+    u_full = unify_val_type(row_e.ty.schema, target_ty)
+    if u_full is None:
+        return None
+    if u_full == row_e.ty.schema:
+        return val
+    new_row: Expr | None = None
+    if row_e.op in ("list_nth", "list_head"):
+        new_coll = coerce_val(row_e.args[0], ListT(u_full))
+        assert isinstance(new_coll, Expr)
+        new_row = Expr(CompoundRefT(u_full), row_e.op, (new_coll,) + row_e.args[1:])
+    elif row_e.op in ("set_get_only", "set_at"):
+        new_coll = coerce_val(row_e.args[0], SetT(u_full))
+        assert isinstance(new_coll, Expr)
+        new_row = Expr(CompoundRefT(u_full), row_e.op, (new_coll,) + row_e.args[1:])
+    elif row_e.op == "map_lookup":
+        m_e = row_e.args[0]
+        if isinstance(m_e, Expr) and isinstance(m_e.ty, MapT):
+            new_m = coerce_val(m_e, MapT(m_e.ty.key, u_full))
+            assert isinstance(new_m, Expr)
+            new_row = Expr(CompoundRefT(u_full), "map_lookup", (new_m, row_e.args[1]))
+    if new_row is None:
+        return None
+    rebuilt = unflatten_val(
+        [Expr(lf, op0, (new_row, i)) for i, lf in enumerate(val_leaves(u_full))],
+        u_full,
+    )
+    if isinstance(val, TupVal) and val.effects and isinstance(rebuilt, TupVal):
+        return TupVal(rebuilt.items, effects=val.effects)
+    return rebuilt
+
+
 def coerce_val(val: Val, target_ty: ValT) -> Val:
     """Coerce polymorphic empty Set()/List()/Map() literals inside val to target_ty."""
+    if isinstance(target_ty, (RecT, TupT, SumT)):
+        shared = _coerce_shared_compound_ref(val, target_ty)
+        if shared is not None:
+            return shared
     if isinstance(target_ty, RecT):
         require(isinstance(val, dict), "record shape mismatch")
         assert isinstance(val, dict)
@@ -845,7 +919,21 @@ def coerce_val(val: Val, target_ty: ValT) -> Val:
     u = unify_val_type(val.ty, target_ty)
     require(u is not None, f"incompatible types: {val.ty} vs {target_ty}")
     assert u is not None
-    if val.op in ("set_empty", "list_empty", "map_empty", "local"):
+    if val.op in ("set_empty", "list_empty", "map_empty", "local") or (
+        in_fold_probe()
+        and val.op in (
+            "fold_acc",
+            "fold_get",
+            "fold_eval",
+            "local_leaf",
+            "helper_param",
+            "helper_get",
+            "row_leaf",
+            "list_row_leaf",
+            "map_val_leaf",
+            "compound_get",
+        )
+    ):
         return Expr(u, val.op, val.args, _force_has_slot=val.has_slot, _force_total=val.quint_total)
     if val.op == "seq":
         c1 = coerce_val(val.args[1], u)
@@ -856,6 +944,69 @@ def coerce_val(val: Val, target_ty: ValT) -> Val:
         c2 = coerce_val(val.args[2], u)
         assert isinstance(c1, Expr) and isinstance(c2, Expr)
         return Expr(u, "ite", (val.args[0], c1, c2))
+    if val.op == "let_val":
+        c3 = coerce_val(val.args[3], u)
+        assert isinstance(c3, Expr)
+        return Expr(u, "let_val", (val.args[0], val.args[1], val.args[2], c3))
+
+    def _replace_leaf_in_schema(sc: ValT, leaf_idx: int, new_leaf: LeafT) -> ValT:
+        pos = 0
+
+        def rebuild(cur: ValT) -> ValT:
+            nonlocal pos
+            if isinstance(cur, (ScalarT, SetT, ListT, MapT)):
+                res = new_leaf if pos == leaf_idx else cur
+                pos += 1
+                return res
+            if isinstance(cur, RecT):
+                return RecT(tuple((k, rebuild(sub)) for k, sub in cur.fields))
+            if isinstance(cur, TupT):
+                return TupT(tuple(rebuild(sub) for sub in cur.items))
+            if isinstance(cur, SumT):
+                pos += 1  # #tag leaf
+                return SumT(tuple((tag, rebuild(sub)) for tag, sub in cur.cases))
+            return cur
+
+        return rebuild(sc)
+
+    if val.op in ("list_nth", "list_head"):
+        a0 = coerce_val(val.args[0], ListT(u))
+        assert isinstance(a0, Expr)
+        return Expr(u, val.op, (a0,) + val.args[1:])
+    if val.op in ("set_get_only", "set_at"):
+        a0 = coerce_val(val.args[0], SetT(u))
+        assert isinstance(a0, Expr)
+        return Expr(u, val.op, (a0,) + val.args[1:])
+    if val.op in ("list_nth_leaf", "list_head_leaf", "set_at_leaf"):
+        row_e = val.args[0]
+        lidx = int(val.args[1])
+        if isinstance(row_e, Expr) and isinstance(row_e.ty, CompoundRefT):
+            new_sc = _replace_leaf_in_schema(row_e.ty.schema, lidx, u)
+            if row_e.op in ("list_nth", "list_head"):
+                new_coll = coerce_val(row_e.args[0], ListT(new_sc))
+                assert isinstance(new_coll, Expr)
+                new_row = Expr(CompoundRefT(new_sc), row_e.op, (new_coll,) + row_e.args[1:])
+                return Expr(u, val.op, (new_row, lidx))
+            if row_e.op in ("set_get_only", "set_at"):
+                new_coll = coerce_val(row_e.args[0], SetT(new_sc))
+                assert isinstance(new_coll, Expr)
+                new_row = Expr(CompoundRefT(new_sc), row_e.op, (new_coll,) + row_e.args[1:])
+                return Expr(u, val.op, (new_row, lidx))
+        if in_fold_probe():
+            return Expr(u, val.op, val.args, _force_has_slot=val.has_slot, _force_total=val.quint_total)
+    if val.op == "map_get_leaf":
+        lk_e = val.args[0]
+        lidx = int(val.args[1])
+        if isinstance(lk_e, Expr) and lk_e.op == "map_lookup" and isinstance(lk_e.ty, CompoundRefT):
+            m_e = lk_e.args[0]
+            if isinstance(m_e, Expr) and isinstance(m_e.ty, MapT):
+                new_vsc = _replace_leaf_in_schema(lk_e.ty.schema, lidx, u)
+                new_m = coerce_val(m_e, MapT(m_e.ty.key, new_vsc))
+                assert isinstance(new_m, Expr)
+                new_lk = Expr(CompoundRefT(new_vsc), "map_lookup", (new_m, lk_e.args[1]))
+                return Expr(u, "map_get_leaf", (new_lk, lidx))
+        if in_fold_probe():
+            return Expr(u, val.op, val.args, _force_has_slot=val.has_slot, _force_total=val.quint_total)
 
     def _coerce_leaf_tuple(tup: tuple[Expr, ...], old_sc: ValT, new_sc: ValT) -> tuple[Expr, ...]:
         if old_sc == new_sc:
@@ -877,10 +1028,23 @@ def coerce_val(val: Val, target_ty: ValT) -> Val:
             a0 = coerce_val(val.args[0], u)
             assert isinstance(a0, Expr)
             return Expr(u, "set_filter", (a0, val.args[1], val.args[2]))
+        if val.op == "set_map" and val.ty.elem is not None:
+            out_l = _coerce_leaf_tuple(val.args[2], val.ty.elem, u.elem)
+            return Expr(u, "set_map", (val.args[0], val.args[1], out_l))
+        if val.op == "set_flat_map":
+            a2 = coerce_val(val.args[2], u)
+            assert isinstance(a2, Expr)
+            return Expr(u, "set_flat_map", (val.args[0], val.args[1], a2))
         if val.op == "set_flatten":
             a0 = coerce_val(val.args[0], SetT(u))
             assert isinstance(a0, Expr)
             return Expr(u, "set_flatten", (a0,))
+        if val.op == "map_keys":
+            m0 = val.args[0]
+            if isinstance(m0, Expr) and isinstance(m0.ty, MapT) and m0.ty.val is not None:
+                cm0 = coerce_val(m0, MapT(u.elem, m0.ty.val))
+                assert isinstance(cm0, Expr)
+                return Expr(u, "map_keys", (cm0,))
     if isinstance(u, ListT) and isinstance(val.ty, ListT) and u.elem is not None:
         if val.op == "list_lit":
             if val.ty.elem is None:
@@ -901,6 +1065,9 @@ def coerce_val(val: Val, target_ty: ValT) -> Val:
             a0 = coerce_val(val.args[0], u)
             assert isinstance(a0, Expr)
             return Expr(u, val.op, (a0,) + val.args[1:])
+        if val.op == "list_map" and val.ty.elem is not None:
+            out_l = _coerce_leaf_tuple(val.args[2], val.ty.elem, u.elem)
+            return Expr(u, "list_map", (val.args[0], val.args[1], out_l))
         if val.op == "list_replace_at":
             a0 = coerce_val(val.args[0], u)
             assert isinstance(a0, Expr) and val.ty.elem is not None
@@ -924,6 +1091,21 @@ def coerce_val(val: Val, target_ty: ValT) -> Val:
             kt = _coerce_leaf_tuple(val.args[1], val.ty.key, u.key)
             vt = _coerce_leaf_tuple(val.args[2], val.ty.val, u.val)
             return Expr(u, val.op, (a0, kt, vt))
+        if val.op == "map_set_by":
+            a0 = coerce_val(val.args[0], u)
+            assert isinstance(a0, Expr) and val.ty.key is not None and val.ty.val is not None
+            kt = _coerce_leaf_tuple(val.args[1], val.ty.key, u.key)
+            vt = _coerce_leaf_tuple(val.args[3], val.ty.val, u.val)
+            return Expr(u, "map_set_by", (a0, kt, val.args[2], vt))
+        if val.op == "map_by" and val.ty.val is not None:
+            s0 = coerce_val(val.args[0], SetT(u.key))
+            assert isinstance(s0, Expr)
+            vt = _coerce_leaf_tuple(val.args[2], val.ty.val, u.val)
+            return Expr(u, "map_by", (s0, val.args[1], vt))
+        if val.op == "set_to_map":
+            s0 = coerce_val(val.args[0], SetT(TupT((u.key, u.val))))
+            assert isinstance(s0, Expr)
+            return Expr(u, "set_to_map", (s0,))
     raise Unsupported(f"cannot coerce polymorphic collection expression of op {val.op!r}")
 
 
@@ -1192,7 +1374,7 @@ class FoldDef:
     body_leaves: tuple[Expr, ...]
     uses_state: bool
     is_total: bool
-    sentinel_checks: tuple[tuple[Expr, Expr], ...] = ()
+    sentinel_checks: tuple[tuple[Expr | None, Expr, Expr], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1237,6 +1419,11 @@ class LoweredModel:
     semantic_classes: list[str]
     init_is_det: bool = True
     retained_imported_runs_count: int = 0
+    int_width: int = 64
+    set_fold_order: str = "strict"
+    include_tests: bool = True
+    has_order_dependent_set_fold: bool = False
+    order_dependent_fold_count: int = 0
 
     @property
     def scalar_count(self) -> int:
@@ -1290,5 +1477,10 @@ class LoweredModel:
             "step_nodes": len(self.step_tree.nodes),
             "init_is_det": self.init_is_det,
             "retained_imported_runs_count": self.retained_imported_runs_count,
+            "int_width": self.int_width,
+            "set_fold_order": self.set_fold_order,
+            "include_tests": self.include_tests,
+            "has_order_dependent_set_fold": self.has_order_dependent_set_fold,
+            "order_dependent_fold_count": self.order_dependent_fold_count,
             "tests": [t.name for t in self.tests],
         }

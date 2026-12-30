@@ -22,7 +22,8 @@ import re
 from dataclasses import replace
 from typing import Any, Sequence
 
-from . import DEFAULT_MAX_PLANS, DEFAULT_SET_CAP, I64_MAX, I64_MIN
+from . import DEFAULT_MAX_PLANS, DEFAULT_SET_CAP, I128_MAX, I128_MIN, I64_MAX, I64_MIN
+from . import types as _qtypes
 from .specialize import specialize_empty_collections
 from .types import (
     BOOL_T,
@@ -88,12 +89,12 @@ from .types import (
     val_leaves,
 )
 
-MAX_CALL_DEPTH = 64
+MAX_CALL_DEPTH = 32
 MAX_TREE_NODES = 4096
 
 
 def con(ty: ScalarT, v: int) -> Expr:
-    require(I64_MIN <= v <= I64_MAX, f"integer constant out of i64 range: {v}")
+    require(I128_MIN <= v <= I128_MAX, f"integer constant out of i128 range: {v}")
     return Expr(ty, "const", (v,))
 
 
@@ -343,9 +344,16 @@ def _param_evaluated_unconditionally(x: dict[str, Any], pname: str) -> bool:
     return False
 
 
-def _expr_uses_tok(x: Any, op_name: str, tok: int, folds: dict[int, FoldDef] | None = None) -> bool:
+def _expr_uses_tok(
+    x: Any,
+    op_name: str,
+    tok: int,
+    folds: dict[int, FoldDef] | None = None,
+    local_exprs: dict[int, tuple[Expr, ...]] | None = None,
+) -> bool:
     seen: set[int] = set()
     seen_folds: set[int] = set()
+    seen_locals: set[tuple[int, int]] = set()
 
     def walk(node: Any) -> bool:
         if isinstance(node, Expr):
@@ -360,7 +368,18 @@ def _expr_uses_tok(x: Any, op_name: str, tok: int, folds: dict[int, FoldDef] | N
                 if fid not in seen_folds and fid in folds:
                     seen_folds.add(fid)
                     fd = folds[fid]
-                    if walk(fd.coll) or walk(fd.init_leaves) or walk(fd.body_leaves):
+                    if (
+                        walk(fd.coll)
+                        or walk(fd.init_leaves)
+                        or walk(fd.body_leaves)
+                        or walk(fd.sentinel_checks)
+                    ):
+                        return True
+            if node.op == "local_leaf" and local_exprs is not None:
+                lk = (int(node.args[0]), int(node.args[1]))
+                if lk not in seen_locals and lk[0] in local_exprs and lk[1] < len(local_exprs[lk[0]]):
+                    seen_locals.add(lk)
+                    if walk(local_exprs[lk[0]][lk[1]]):
                         return True
             return any(walk(a) for a in node.args)
         if isinstance(node, (tuple, list)):
@@ -433,11 +452,26 @@ class Lowerer:
         max_plans: int = DEFAULT_MAX_PLANS,
         set_cap: int = DEFAULT_SET_CAP,
         type_table: dict[str, Any] | None = None,
+        set_fold_order: str = "strict",
+        int_width: int | None = None,
     ) -> None:
+        require(
+            set_fold_order in ("strict", "canonical"),
+            f"invalid set_fold_order: {set_fold_order!r} (expected 'strict' or 'canonical')",
+        )
+        require(
+            int_width in (None, 64, 128),
+            f"invalid int_width: {int_width!r} (expected None, 64, or 128)",
+        )
         self.mod = mod
         self.max_plans = max_plans
         self.set_cap = set_cap
         self.type_table = type_table or {}
+        self.set_fold_order = set_fold_order
+        self._requested_int_width = int_width
+        self._detected_int_width = 128 if int_width == 128 else 64
+        self.order_dependent_fold_count = 0
+        self._in_fold_probe = False
         decls = mod.get("declarations", [])
         for d in decls:
             kind = d.get("kind")
@@ -458,7 +492,10 @@ class Lowerer:
         self.state: dict[str, Val] = {}
         self.strings: dict[str, int] = {}
         self.classes: set[str] = {"scalar_record"}
-        self._call_stack: list[str] = []
+        if self._detected_int_width == 128:
+            self.classes.add("int128")
+        self._lexical_defs: frozenset[str] = frozenset()
+        self._dyn_call_stack: list[str] = []
         self._tok_id = 0
         self.type_scopes: list[dict[str, ValT]] = []
 
@@ -762,10 +799,23 @@ class Lowerer:
             env[pname] = a
         return body, env, eager
 
+    def _int_con(self, v: int) -> Expr:
+        if self._requested_int_width == 64:
+            require(I64_MIN <= v <= I64_MAX, f"integer constant out of i64 range: {v}")
+        else:
+            require(I128_MIN <= v <= I128_MAX, f"integer constant out of i128 range: {v}")
+            if v < I64_MIN or v > I64_MAX:
+                self._detected_int_width = 128
+                self.classes.add("int128")
+        return con(INT_T, v)
+
     def _bind(self, name: str, args: list[Val]) -> tuple[dict[str, Any], dict[str, Val], list[Expr]]:
         require(name in self.defs, f"unknown definition: {name}")
-        require(name not in self._call_stack, f"recursive definition unsupported: {name}")
-        require(len(self._call_stack) < MAX_CALL_DEPTH, "call depth exceeded")
+        require(name not in self._lexical_defs, f"recursive definition unsupported: {name}")
+        if len(self._dyn_call_stack) >= MAX_CALL_DEPTH:
+            if name in self._dyn_call_stack:
+                raise Unsupported(f"recursive definition unsupported: {name}")
+            raise Unsupported("call depth exceeded")
         d = self.defs[name]
         expr = d["expr"]
         if expr["kind"] == "lambda":
@@ -782,8 +832,8 @@ class Lowerer:
             f"non-pure def {name} ({q}) in value",
         )
         # Keep zero-arg pureval constants inline so static oneOf/reps/item see literals directly.
-        # Keep higher-order calls with ClosureVal args inline.
-        if (q == "pureval" and not args) or any(is_closure(a) for a in args):
+        # Keep higher-order calls with ClosureVal args inline (and avoid caching helpers during fold type probes).
+        if self._in_fold_probe or (q == "pureval" and not args) or any(is_closure(a) for a in args):
             return self._inline_pure_def(name, args)
 
         # Unify formal parameter AST types against actual concrete shapes (supports polymorphic helpers!).
@@ -831,11 +881,14 @@ class Lowerer:
                     ]
                     formal_vals.append(unflatten_val(pexprs, pt))
                 body, env, _eager = self._bind(name, formal_vals)
-                self._call_stack.append(name)
+                prev_lex = self._lexical_defs
+                self._lexical_defs = prev_lex | {name}
+                self._dyn_call_stack.append(name)
                 try:
                     res = self.value(body, env)
                 finally:
-                    self._call_stack.pop()
+                    self._dyn_call_stack.pop()
+                    self._lexical_defs = prev_lex
                 if is_closure(res) or not is_concrete_type(type_of_val(res)):
                     # Cannot specialize closure or polymorphic return as Kova fn; inline instead.
                     return self._inline_pure_def(name, coerced_args, bound)
@@ -922,7 +975,9 @@ class Lowerer:
         bound: dict[str, ValT] | None = None,
     ) -> Val:
         body, env, eager = self._bind(name, args)
-        self._call_stack.append(name)
+        prev_lex = self._lexical_defs
+        self._lexical_defs = prev_lex | {name}
+        self._dyn_call_stack.append(name)
         if bound:
             self.type_scopes.append(bound)
         try:
@@ -930,17 +985,21 @@ class Lowerer:
         finally:
             if bound:
                 self.type_scopes.pop()
-            self._call_stack.pop()
+            self._dyn_call_stack.pop()
+            self._lexical_defs = prev_lex
 
     def _call_closure_value(self, closure: ClosureVal, args: list[Val]) -> Val:
-        require(len(self._call_stack) < MAX_CALL_DEPTH, "closure call depth exceeded")
+        require(len(self._dyn_call_stack) < MAX_CALL_DEPTH, "closure call depth exceeded")
         require(not closure.is_action, "action closure used in value context")
         body, env, eager = self._bind_lambda(closure.lam, args, dict(closure.env), "<lambda>")
-        self._call_stack.append("<closure>")
+        prev_lex = self._lexical_defs
+        self._lexical_defs = closure.lexical_defs
+        self._dyn_call_stack.append("<closure>")
         try:
             return make_seq(eager, self.value(body, env))
         finally:
-            self._call_stack.pop()
+            self._dyn_call_stack.pop()
+            self._lexical_defs = prev_lex
 
     def _eval_lambda1_row(
         self, lam: dict[str, Any], row_kind: str, elem_ty: ValT, env: dict[str, Val]
@@ -996,13 +1055,13 @@ class Lowerer:
     def value(self, x: dict[str, Any], env: dict[str, Val]) -> Val:
         k = x["kind"]
         if k == "int":
-            return con(INT_T, int(x["value"]))
+            return self._int_con(int(x["value"]))
         if k == "bool":
             return con(BOOL_T, 1 if x["value"] else 0)
         if k == "str":
             return con(STR_T, self.str_id(x["value"]))
         if k == "lambda":
-            return ClosureVal(x, tuple(env.items()), is_action=False)
+            return ClosureVal(x, tuple(env.items()), is_action=False, lexical_defs=self._lexical_defs)
         if k == "name":
             n = x["name"]
             if n in env:
@@ -1019,7 +1078,9 @@ class Lowerer:
             if q in ("def", "puredef") and d["expr"].get("kind") == "lambda":
                 new_env = dict(env)
                 if d["name"] != "_":
-                    new_env[d["name"]] = ClosureVal(d["expr"], tuple(env.items()), is_action=False)
+                    new_env[d["name"]] = ClosureVal(
+                        d["expr"], tuple(env.items()), is_action=False, lexical_defs=self._lexical_defs
+                    )
                 return self.value(x["expr"], new_env)
             require(q in ("val", "pureval"), f"unsupported value let qualifier: {q}")
             bound = self.value(d["expr"], env)
@@ -1031,7 +1092,17 @@ class Lowerer:
             ):
                 bty = type_of_val(bound)
                 bleaves = val_leaves(bty)
-                if len(bleaves) > 0:
+                if len(bleaves) > 0 and is_concrete_type(bty):
+                    saved_folds = dict(self.folds)
+                    saved_acc_types = dict(self.acc_types)
+                    saved_row_types = dict(self.row_types)
+                    saved_local_types = dict(self.local_types)
+                    saved_local_exprs = dict(self.local_exprs)
+                    saved_od_count = self.order_dependent_fold_count
+                    saved_classes = set(self.classes)
+                    saved_helpers = dict(self.helpers)
+                    saved_helper_sigs = dict(self.helper_sigs)
+                    saved_next_hid = self._next_hid
                     lid = self._fresh_tok()
                     self.local_types[lid] = bty
                     b_flat = flatten_val(bound, bty)
@@ -1052,19 +1123,30 @@ class Lowerer:
                     new_env[vname] = unflatten_val(ref_leaves, bty)
                     body_val = self.value(x["expr"], new_env)
                     body_ty = type_of_val(body_val)
-                    body_leaves_t = val_leaves(body_ty)
-                    if len(body_leaves_t) == 0:
-                        le = Expr(INT_T, "let_val", (lid, bty, b_flat, _seq_zero(val_effects(body_val))))
-                        return make_seq([le], default_val_for_type(body_ty))
-                    body_flat = flatten_val(body_val, body_ty)
-                    if len(body_leaves_t) == 1:
-                        le = Expr(body_leaves_t[0], "let_val", (lid, bty, b_flat, body_flat[0]))
-                        return unflatten_val([le], body_ty)
-                    ce = Expr(CompoundRefT(body_ty), "compound_let", (lid, bty, b_flat, body_flat))
-                    return unflatten_val(
-                        [Expr(lf, "compound_get", (ce, i)) for i, lf in enumerate(body_leaves_t)],
-                        body_ty,
-                    )
+                    if is_concrete_type(body_ty):
+                        body_leaves_t = val_leaves(body_ty)
+                        if len(body_leaves_t) == 0:
+                            le = Expr(INT_T, "let_val", (lid, bty, b_flat, _seq_zero(val_effects(body_val))))
+                            return make_seq([le], default_val_for_type(body_ty))
+                        body_flat = flatten_val(body_val, body_ty)
+                        if len(body_leaves_t) == 1:
+                            le = Expr(body_leaves_t[0], "let_val", (lid, bty, b_flat, body_flat[0]))
+                            return unflatten_val([le], body_ty)
+                        ce = Expr(CompoundRefT(body_ty), "compound_let", (lid, bty, b_flat, body_flat))
+                        return unflatten_val(
+                            [Expr(lf, "compound_get", (ce, i)) for i, lf in enumerate(body_leaves_t)],
+                            body_ty,
+                        )
+                    self.folds = saved_folds
+                    self.acc_types = saved_acc_types
+                    self.row_types = saved_row_types
+                    self.local_types = saved_local_types
+                    self.local_exprs = saved_local_exprs
+                    self.order_dependent_fold_count = saved_od_count
+                    self.classes = saved_classes
+                    self.helpers = saved_helpers
+                    self.helper_sigs = saved_helper_sigs
+                    self._next_hid = saved_next_hid
             new_env = dict(env)
             if vname != "_":
                 new_env[vname] = bound
@@ -1450,7 +1532,7 @@ class Lowerer:
             return Expr(BOOL_T, f"set_{op}", (s, tok, pred))
         if op == "fold":
             self.classes.add("bounded_set")
-            return self._lower_fold("set_fold", a, env)
+            return self._lower_fold("set_fold", a, env, node=x)
         if op == "flatten":
             self.classes.add("bounded_set")
             arg0 = a[0]
@@ -1674,7 +1756,7 @@ class Lowerer:
             return Expr(xs.ty, "list_select", (xs, tok, pred))
         if op == "foldl":
             self.classes.add("bounded_list")
-            return self._lower_fold("list_foldl", a, env)
+            return self._lower_fold("list_foldl", a, env, node=x)
 
         # ---- Map operations ----
         if op == "Map":
@@ -1847,9 +1929,13 @@ class Lowerer:
                 require(not val_effects(body), "partial side effect inside zero-leaf mapBy body unsupported")
             return Expr(mt, "map_by", (s, tok, flatten_val(body, vty)))
 
-        # Handle literal I64_MIN (-9223372036854775808)
-        if op == "iuminus" and len(a) == 1 and a[0].get("kind") == "int" and int(a[0]["value"]) == -I64_MIN:
-            return con(INT_T, I64_MIN)
+        # Handle literal boundary minimums (-2^63 and -2^127)
+        if op == "iuminus" and len(a) == 1 and a[0].get("kind") == "int":
+            lit_v = int(a[0]["value"])
+            if lit_v == -I64_MIN:
+                return self._int_con(I64_MIN)
+            if lit_v == -I128_MIN:
+                return self._int_con(I128_MIN)
 
         # ---- Scalar / boolean / arithmetic ops ----
         vs = [self.value(y, env) for y in a]
@@ -1882,7 +1968,13 @@ class Lowerer:
             return Expr(out_t, op, tuple(vs))
         raise Unsupported(f"unsupported opcode: {op}")
 
-    def _lower_fold(self, op_name: str, args: list[dict[str, Any]], env: dict[str, Val]) -> Val:
+    def _lower_fold(
+        self,
+        op_name: str,
+        args: list[dict[str, Any]],
+        env: dict[str, Val],
+        node: dict[str, Any] | None = None,
+    ) -> Val:
         coll = self.value(args[0], env)
         init_val = self.value(args[1], env)
         if op_name == "set_fold":
@@ -1898,15 +1990,43 @@ class Lowerer:
 
         # Fixed-point type inference discovers concrete types for polymorphic empty collections.
         acc_ty = type_of_val(init_val)
-        max_rounds = max(2, len(val_leaves(acc_ty)) + 1)
-        for _ in range(max_rounds):
-            _, _, probe_body = self._eval_fold_lambda(args[2], acc_ty, row_kind, elem_ty, env)
-            next_ty = unify_val_type(acc_ty, type_of_val(probe_body))
-            require(next_ty is not None, "fold accumulator type unification failed")
-            assert next_ty is not None
-            if next_ty == acc_ty:
-                break
-            acc_ty = next_ty
+        if not is_concrete_type(acc_ty) and node is not None:
+            inf_ty = self._inferred_node_type(node)
+            if inf_ty is not None:
+                u_inf = unify_val_type(acc_ty, inf_ty)
+                if u_inf is not None:
+                    acc_ty = u_inf
+        if not is_concrete_type(acc_ty):
+            max_rounds = max(2, len(val_leaves(acc_ty)) + 1)
+            prev_probe = self._in_fold_probe
+            prev_qtypes_probe = _qtypes.set_in_fold_probe(True)
+            saved_folds = dict(self.folds)
+            saved_acc_types = dict(self.acc_types)
+            saved_row_types = dict(self.row_types)
+            saved_local_types = dict(self.local_types)
+            saved_local_exprs = dict(self.local_exprs)
+            saved_od_count = self.order_dependent_fold_count
+            saved_classes = set(self.classes)
+            self._in_fold_probe = True
+            try:
+                for _ in range(max_rounds):
+                    _, _, probe_body = self._eval_fold_lambda(args[2], acc_ty, row_kind, elem_ty, env)
+                    next_ty = unify_val_type(acc_ty, type_of_val(probe_body))
+                    require(next_ty is not None, "fold accumulator type unification failed")
+                    assert next_ty is not None
+                    if next_ty == acc_ty:
+                        break
+                    acc_ty = next_ty
+            finally:
+                self._in_fold_probe = prev_probe
+                _qtypes.set_in_fold_probe(prev_qtypes_probe)
+                self.folds = saved_folds
+                self.acc_types = saved_acc_types
+                self.row_types = saved_row_types
+                self.local_types = saved_local_types
+                self.local_exprs = saved_local_exprs
+                self.order_dependent_fold_count = saved_od_count
+                self.classes = saved_classes
 
         require(is_concrete_type(acc_ty), f"unresolved polymorphic collection in fold accumulator: {acc_ty}")
         self._note_type_classes(acc_ty)
@@ -1921,37 +2041,53 @@ class Lowerer:
             body_leaves = (_seq_zero(body_unit_effs),)
 
         eff_op = op_name
-        sentinel_checks: tuple[tuple[Expr, Expr], ...] = ()
+        sentinel_checks: tuple[tuple[Expr | None, Expr, Expr], ...] = ()
         if op_name == "set_fold":
-            uses_acc = any(_expr_uses_tok(be, "fold_acc", acc_tok, self.folds) for be in body_leaves)
-            uses_row = any(_expr_uses_tok(be, "row_leaf", row_tok, self.folds) for be in body_leaves)
+            uses_acc = any(
+                _expr_uses_tok(be, "fold_acc", acc_tok, self.folds, self.local_exprs) for be in body_leaves
+            )
+            uses_row = any(
+                _expr_uses_tok(be, "row_leaf", row_tok, self.folds, self.local_exprs) for be in body_leaves
+            )
             if not uses_acc and uses_row:
-                require(
-                    coll.op != "fold_acc",
-                    "non-singleton worklist Set.fold extraction unsupported",
-                )
-                unwrapped = coll
-                if unwrapped.op == "local_leaf":
-                    lid0, idx0 = int(unwrapped.args[0]), int(unwrapped.args[1])
-                    if lid0 in self.local_exprs and idx0 < len(self.local_exprs[lid0]):
-                        unwrapped = self.local_exprs[lid0][idx0]
-                if unwrapped.op == "set_filter":
-                    fsrc, fpred = unwrapped.args[0], unwrapped.args[2]
-                    if (
-                        isinstance(fsrc, Expr)
-                        and fsrc.op in ("helper_call", "local_leaf")
-                        and not _expr_uses_op(fpred, "eq")
-                    ):
-                        raise Unsupported("non-singleton filtered Set.fold extraction unsupported")
-                eff_op = "set_fold_single"
+                if self.set_fold_order == "canonical":
+                    if not self._in_fold_probe:
+                        self.order_dependent_fold_count += 1
+                        self.classes.add("canonical_set_fold")
+                    eff_op = "set_fold"
+                else:
+                    require(
+                        coll.op != "fold_acc",
+                        "non-singleton worklist Set.fold extraction unsupported",
+                    )
+                    unwrapped = coll
+                    if unwrapped.op == "local_leaf":
+                        lid0, idx0 = int(unwrapped.args[0]), int(unwrapped.args[1])
+                        if lid0 in self.local_exprs and idx0 < len(self.local_exprs[lid0]):
+                            unwrapped = self.local_exprs[lid0][idx0]
+                    if unwrapped.op == "set_filter":
+                        fsrc, fpred = unwrapped.args[0], unwrapped.args[2]
+                        if (
+                            isinstance(fsrc, Expr)
+                            and fsrc.op in ("helper_call", "local_leaf")
+                            and not _expr_uses_op(fpred, "eq")
+                        ):
+                            raise Unsupported("non-singleton filtered Set.fold extraction unsupported")
+                    eff_op = "set_fold_single"
             elif uses_acc and uses_row:
                 ok_oi, s_checks = self._check_set_fold_order_independent(
                     coll, acc_ty, elem_ty, acc_tok, row_tok, init_leaves, body_leaves
                 )
-                if ok_oi:
+                if ok_oi and not s_checks:
+                    pass
+                elif ok_oi and s_checks and self.set_fold_order != "canonical":
                     sentinel_checks = s_checks
-                    if sentinel_checks:
-                        eff_op = "set_fold_sentinel"
+                    eff_op = "set_fold_sentinel"
+                elif self.set_fold_order == "canonical":
+                    if not self._in_fold_probe:
+                        self.order_dependent_fold_count += 1
+                        self.classes.add("canonical_set_fold")
+                    eff_op = "set_fold"
                 else:
                     if contains_list_type(acc_ty):
                         is_indexed_singleton_filter = (
@@ -1973,7 +2109,7 @@ class Lowerer:
             coll.has_slot
             or any(e.has_slot for e in init_leaves)
             or any(e.has_slot for e in body_leaves)
-            or any(se.has_slot or sv.has_slot for se, sv in sentinel_checks)
+            or any((sg is not None and sg.has_slot) or se.has_slot or sv.has_slot for sg, se, sv in sentinel_checks)
         )
         is_tot = (
             eff_op not in ("set_fold_single", "set_fold_singleton_acc", "set_fold_sentinel")
@@ -2015,39 +2151,67 @@ class Lowerer:
         )
 
     def _unfold_for_order_check(self, e: Expr, depth: int = 0) -> Expr:
-        """Unfold pure single-step helper calls, compound_ite projections, and local lets for analysis."""
-        if depth >= 4:
+        """Unfold pure helper calls, compound_ite projections, and local lets for order-independence analysis."""
+        if depth >= 8:
             return e
+
+        memo: dict[int, Any] = {}
+        aborted = False
 
         def subst_expr(
             node: Any,
             h_map: dict[tuple[int, int, int], Expr] | None,
             l_map: dict[tuple[int, int], Expr] | None,
         ) -> Any:
+            nonlocal aborted
+            if aborted:
+                return node
             if isinstance(node, Expr):
+                nid = id(node)
+                hit = memo.get(nid)
+                if hit is not None:
+                    return hit
+                if len(memo) >= 512:
+                    aborted = True
+                    return node
+                if node.op in ("fold_eval", "fold_get"):
+                    # FoldDef captures helper_param / local_leaf outside node.args; never unfold through it.
+                    aborted = True
+                    return node
                 if h_map is not None and node.op == "helper_param":
                     k = (int(node.args[0]), int(node.args[1]), int(node.args[2]))
-                    if k in h_map:
-                        return h_map[k]
+                    res = h_map.get(k, node)
+                    memo[nid] = res
+                    return res
                 if l_map is not None and node.op == "local_leaf":
                     k2 = (int(node.args[0]), int(node.args[1]))
-                    if k2 in l_map:
-                        return l_map[k2]
+                    res = l_map.get(k2, node)
+                    memo[nid] = res
+                    return res
                 new_args = tuple(subst_expr(a, h_map, l_map) for a in node.args)
-                if new_args == node.args:
+                if aborted or new_args == node.args:
+                    memo[nid] = node
                     return node
-                return Expr(
+                res = Expr(
                     node.ty,
                     node.op,
                     new_args,
                     _force_has_slot=node._force_has_slot,
                     _force_total=node._force_total,
                 )
+                memo[nid] = res
+                return res
             if isinstance(node, tuple):
                 return tuple(subst_expr(a, h_map, l_map) for a in node)
             return node
 
-        if e.op == "helper_call":
+        if e.op == "local_leaf":
+            lid, li = int(e.args[0]), int(e.args[1])
+            if lid in self.local_exprs and li < len(self.local_exprs[lid]):
+                target = self.local_exprs[lid][li]
+                if not _expr_uses_op(target, "helper_param") and not _expr_uses_op(target, "fold_eval"):
+                    return self._unfold_for_order_check(target, depth + 1)
+        elif e.op == "helper_call":
             hid, arg_tuples = int(e.args[0]), e.args[1]
             hdef = self.helpers.get(hid)
             if hdef is not None and len(hdef.body_leaves) == 1:
@@ -2056,7 +2220,7 @@ class Lowerer:
                     for li, aexpr in enumerate(atup):
                         h_map[(hid, pi, li)] = aexpr
                 unfolded = subst_expr(hdef.body_leaves[0], h_map, None)
-                if isinstance(unfolded, Expr):
+                if not aborted and isinstance(unfolded, Expr):
                     return self._unfold_for_order_check(unfolded, depth + 1)
         elif e.op == "helper_get":
             hc, li = e.args[0], int(e.args[1])
@@ -2069,7 +2233,7 @@ class Lowerer:
                         for j, aexpr in enumerate(atup):
                             h_map[(hid, pi, j)] = aexpr
                     unfolded = subst_expr(hdef.body_leaves[li], h_map, None)
-                    if isinstance(unfolded, Expr):
+                    if not aborted and isinstance(unfolded, Expr):
                         return self._unfold_for_order_check(unfolded, depth + 1)
         elif e.op == "compound_get":
             cc, li = e.args[0], int(e.args[1])
@@ -2082,13 +2246,13 @@ class Lowerer:
                 lid, _, rhs_t, body_t = cc.args
                 l_map = {(int(lid), j): re_e for j, re_e in enumerate(rhs_t)}
                 unfolded = subst_expr(body_t[li], None, l_map)
-                if isinstance(unfolded, Expr):
+                if not aborted and isinstance(unfolded, Expr):
                     return self._unfold_for_order_check(unfolded, depth + 1)
         elif e.op == "let_val":
             lid, _, rhs_t, body_e = e.args
             l_map = {(int(lid), j): re_e for j, re_e in enumerate(rhs_t)}
             unfolded = subst_expr(body_e, None, l_map)
-            if isinstance(unfolded, Expr):
+            if not aborted and isinstance(unfolded, Expr):
                 return self._unfold_for_order_check(unfolded, depth + 1)
         return e
 
@@ -2101,23 +2265,37 @@ class Lowerer:
         row_tok: int,
         init_leaves: tuple[Expr, ...],
         body_leaves: tuple[Expr, ...],
-    ) -> tuple[bool, tuple[tuple[Expr, Expr], ...]]:
+    ) -> tuple[bool, tuple[tuple[Expr | None, Expr, Expr], ...]]:
         """Strict structural proof that a Set.fold accumulator is independent of iteration order."""
-        if contains_list_type(acc_ty):
-            return False, ()
         acc_leaves_t = val_leaves(acc_ty)
         if len(body_leaves) != len(acc_leaves_t) or len(init_leaves) != len(acc_leaves_t):
             return False, ()
 
+        def _and_guard(g1: Expr | None, g2: Expr | None) -> Expr | None:
+            if g1 is None:
+                return g2
+            if g2 is None:
+                return g1
+            return Expr(BOOL_T, "and", (g1, g2))
+
+        def _conjoin_all(parts: Sequence[Expr]) -> Expr | None:
+            if not parts:
+                return None
+            if len(parts) == 1:
+                return parts[0]
+            return Expr(BOOL_T, "and", tuple(parts))
+
         def uses_any_acc(ex: Any) -> bool:
             if isinstance(ex, Expr):
-                return _expr_uses_tok(ex, "fold_acc", acc_tok, self.folds)
+                return _expr_uses_tok(ex, "fold_acc", acc_tok, self.folds, self.local_exprs)
             if isinstance(ex, tuple):
                 return any(uses_any_acc(a) for a in ex)
             return False
 
         def uses_other_acc(ex: Any, self_idx: int) -> bool:
             seen: set[int] = set()
+            seen_folds: set[int] = set()
+            seen_locals: set[tuple[int, int]] = set()
 
             def walk(n: Any) -> bool:
                 if isinstance(n, Expr):
@@ -2128,9 +2306,22 @@ class Lowerer:
                     if n.op == "fold_acc" and int(n.args[0]) == acc_tok and int(n.args[1]) != self_idx:
                         return True
                     if n.op == "fold_eval":
-                        fd2 = self.folds.get(int(n.args[0]))
-                        if fd2 is not None:
-                            return walk(fd2.coll) or walk(fd2.init_leaves) or walk(fd2.body_leaves)
+                        fid2 = int(n.args[0])
+                        if fid2 not in seen_folds and fid2 in self.folds:
+                            seen_folds.add(fid2)
+                            fd2 = self.folds[fid2]
+                            return (
+                                walk(fd2.coll)
+                                or walk(fd2.init_leaves)
+                                or walk(fd2.body_leaves)
+                                or walk(fd2.sentinel_checks)
+                            )
+                    if n.op == "local_leaf":
+                        lk = (int(n.args[0]), int(n.args[1]))
+                        if lk not in seen_locals and lk[0] in self.local_exprs and lk[1] < len(self.local_exprs[lk[0]]):
+                            seen_locals.add(lk)
+                            if walk(self.local_exprs[lk[0]][lk[1]]):
+                                return True
                     return any(walk(a) for a in n.args)
                 if isinstance(n, tuple):
                     return any(walk(a) for a in n)
@@ -2140,7 +2331,7 @@ class Lowerer:
 
         def uses_row(ex: Any) -> bool:
             if isinstance(ex, Expr):
-                return _expr_uses_tok(ex, "row_leaf", row_tok, self.folds)
+                return _expr_uses_tok(ex, "row_leaf", row_tok, self.folds, self.local_exprs)
             if isinstance(ex, tuple):
                 return any(uses_row(a) for a in ex)
             return False
@@ -2148,22 +2339,69 @@ class Lowerer:
         def is_var(ex: Expr, kind: str, tok: int, idx: int) -> bool:
             return ex.op == kind and int(ex.args[0]) == tok and int(ex.args[1]) == idx
 
+        def is_expr_plus_const(ex: Expr, base: Expr, delta: int) -> bool:
+            ex = self._unfold_for_order_check(ex)
+            if ex.op == "iadd":
+                a0, a1 = self._unfold_for_order_check(ex.args[0]), self._unfold_for_order_check(ex.args[1])
+                if a0 == base and a1.op == "const" and int(a1.args[0]) == delta:
+                    return True
+                if a1 == base and a0.op == "const" and int(a0.args[0]) == delta:
+                    return True
+            if ex.op == "isub":
+                a0, a1 = self._unfold_for_order_check(ex.args[0]), self._unfold_for_order_check(ex.args[1])
+                if a0 == base and a1.op == "const" and int(a1.args[0]) == -delta:
+                    return True
+            return False
+
         elem_n = len(val_leaves(elem_ty))
+
+        # Discover provably unique subsets of row leaves when `coll` is `set_map(...)` (or filtered).
+        unique_row_subsets: list[set[int]] = []
+        coll_unwrapped = self._unfold_for_order_check(coll)
+        while coll_unwrapped.op == "set_filter":
+            coll_unwrapped = self._unfold_for_order_check(coll_unwrapped.args[0])
+        if coll_unwrapped.op == "set_map":
+            src_s, map_tok, out_l = coll_unwrapped.args[0], int(coll_unwrapped.args[1]), coll_unwrapped.args[2]
+            if isinstance(src_s, Expr) and isinstance(src_s.ty, SetT) and src_s.ty.elem is not None:
+                base_n = len(val_leaves(src_s.ty.elem))
+                if base_n >= 1:
+                    # Map each base row leaf to which output leaf position(s) directly expose it.
+                    src_to_out: dict[int, int] = {}
+                    for oi, oe in enumerate(out_l):
+                        oe_u = self._unfold_for_order_check(oe)
+                        if oe_u.op == "row_leaf" and int(oe_u.args[0]) == map_tok:
+                            src_to_out.setdefault(int(oe_u.args[1]), oi)
+                    if len(src_to_out) == base_n:
+                        unique_row_subsets.append(set(src_to_out.values()))
 
         def is_injective_key(k_leaves: tuple[Expr, ...]) -> bool:
             if any(uses_any_acc(ke) for ke in k_leaves):
                 return False
             if elem_n >= 1:
+                unfolded_k = tuple(self._unfold_for_order_check(ke) for ke in k_leaves)
                 row_idxs = {
                     int(ke.args[1])
-                    for ke in k_leaves
+                    for ke in unfolded_k
                     if ke.op == "row_leaf" and int(ke.args[0]) == row_tok
                 }
                 if row_idxs == set(range(elem_n)):
                     return True
-            # Provable bijection: integer rank `base + coll.filter(o => o < e).size()` on Set[int].
+                for uset in unique_row_subsets:
+                    if uset.issubset(row_idxs):
+                        return True
+            # Provable bijections on single scalar int element: affine offset / negation / rank.
             if elem_n == 1 and elem_ty == INT_T and len(k_leaves) == 1:
                 ke0 = self._unfold_for_order_check(k_leaves[0])
+                if ke0.op == "iuminus" and is_var(self._unfold_for_order_check(ke0.args[0]), "row_leaf", row_tok, 0):
+                    return True
+                if ke0.op in ("iadd", "isub"):
+                    x0 = self._unfold_for_order_check(ke0.args[0])
+                    y0 = self._unfold_for_order_check(ke0.args[1])
+                    if (is_var(x0, "row_leaf", row_tok, 0) and not uses_any_acc(y0) and not uses_row(y0)) or (
+                        is_var(y0, "row_leaf", row_tok, 0) and not uses_any_acc(x0) and not uses_row(x0)
+                    ):
+                        return True
+                # Integer rank: `base + coll.filter(o => o < e).size()` on Set[int].
                 rank_cand: Expr | None = None
                 if ke0.op == "iadd":
                     x0, y0 = ke0.args[0], ke0.args[1]
@@ -2205,11 +2443,34 @@ class Lowerer:
                     and ex.args[1] == k_leaves
                 ):
                     return True
-                if ex.op in ("fold_acc", "fold_eval"):
+                if ex.op in ("fold_acc", "fold_eval", "local_leaf"):
                     return False
                 return all(only_reads_self_at_key(a, self_idx, k_leaves) for a in ex.args)
             if isinstance(ex, tuple):
                 return all(only_reads_self_at_key(a, self_idx, k_leaves) for a in ex)
+            return True
+
+        def only_reads_self_list_at_idx(ex: Any, self_idx: int, idx_e: Expr) -> bool:
+            if isinstance(ex, Expr):
+                ex = self._unfold_for_order_check(ex)
+                if not uses_any_acc(ex):
+                    return True
+                if (
+                    ex.op == "list_nth"
+                    and is_var(ex.args[0], "fold_acc", acc_tok, self_idx)
+                    and self._unfold_for_order_check(ex.args[1]) == idx_e
+                ):
+                    return True
+                if (
+                    ex.op == "list_length"
+                    and is_var(ex.args[0], "fold_acc", acc_tok, self_idx)
+                ):
+                    return True
+                if ex.op in ("fold_acc", "fold_eval", "local_leaf"):
+                    return False
+                return all(only_reads_self_list_at_idx(a, self_idx, idx_e) for a in ex.args)
+            if isinstance(ex, tuple):
+                return all(only_reads_self_list_at_idx(a, self_idx, idx_e) for a in ex)
             return True
 
         def merge_tags(t1: Any, t2: Any) -> Any:
@@ -2235,24 +2496,141 @@ class Lowerer:
                     return ("map_ac", merged_sub)
             return None
 
+        # Whole-accumulator record/tuple max/min check (e.g. `if (cand.k > best.k) cand else best`
+        # when key is injective or has a deterministic tie-break covering injective leaves).
+        def check_whole_record_minmax() -> tuple[bool, tuple[tuple[Expr | None, Expr, Expr], ...]]:
+            if len(body_leaves) < 2:
+                return False, ()
+            shared_cond: Expr | None = None
+            cand_leaves: list[Expr | None] = []
+            for idx, bl in enumerate(body_leaves):
+                u = self._unfold_for_order_check(bl)
+                while u.op == "seq":
+                    if uses_any_acc(u.args[0]):
+                        return False, ()
+                    u = self._unfold_for_order_check(u.args[1])
+                if is_var(u, "fold_acc", acc_tok, idx):
+                    cand_leaves.append(None)
+                    continue
+                if u.op != "ite":
+                    return False, ()
+                c_e = self._unfold_for_order_check(u.args[0])
+                t_e, e_e = self._unfold_for_order_check(u.args[1]), self._unfold_for_order_check(u.args[2])
+                if is_var(e_e, "fold_acc", acc_tok, idx) and not uses_any_acc(t_e):
+                    pass
+                elif is_var(t_e, "fold_acc", acc_tok, idx) and not uses_any_acc(e_e):
+                    c_e = Expr(BOOL_T, "not", (c_e,))
+                    t_e = e_e
+                else:
+                    return False, ()
+                if shared_cond is None:
+                    shared_cond = c_e
+                elif shared_cond != c_e:
+                    return False, ()
+                cand_leaves.append(t_e)
+            if shared_cond is None:
+                return False, ()
+
+            # Strip outer row-only filter conjuncts from shared_cond: `P(row) and Q(acc, row)`.
+            core_cond = shared_cond
+            filter_conjs: list[Expr] = []
+            while core_cond.op == "and":
+                acc_positions = [i for i, a in enumerate(core_cond.args) if uses_any_acc(a)]
+                if len(acc_positions) != 1:
+                    return False, ()
+                acc_pos = acc_positions[0]
+                if not all(a.quint_total for a in core_cond.args[acc_pos + 1:]):
+                    return False, ()
+                for i, a in enumerate(core_cond.args):
+                    if i != acc_pos:
+                        filter_conjs.append(a)
+                core_cond = self._unfold_for_order_check(core_cond.args[acc_pos])
+
+            def parse_strict_order(
+                cnd: Expr,
+            ) -> tuple[list[tuple[int, Expr, str]], list[tuple[Expr | None, Expr, Expr]]] | None:
+                """Return (order_keys, sentinels) functionally without mutating shared state."""
+                cnd = self._unfold_for_order_check(cnd)
+                if cnd.op in ("ilt", "igt"):
+                    ca, cb = self._unfold_for_order_check(cnd.args[0]), self._unfold_for_order_check(cnd.args[1])
+                    if ca.op == "fold_acc" and int(ca.args[0]) == acc_tok and not uses_any_acc(cb):
+                        k_idx = int(ca.args[1])
+                        if cand_leaves[k_idx] == cb:
+                            return ([(k_idx, cb, "max" if cnd.op == "ilt" else "min")], [])
+                    if cb.op == "fold_acc" and int(cb.args[0]) == acc_tok and not uses_any_acc(ca):
+                        k_idx = int(cb.args[1])
+                        if cand_leaves[k_idx] == ca:
+                            return ([(k_idx, ca, "max" if cnd.op == "igt" else "min")], [])
+                if cnd.op == "or" and len(cnd.args) == 2:
+                    d0, d1 = self._unfold_for_order_check(cnd.args[0]), self._unfold_for_order_check(cnd.args[1])
+                    # Case 1: Sentinel `acc[k] == init[k] or cmp`
+                    for eq_p, rest_p in ((d0, d1), (d1, d0)):
+                        if eq_p.op == "eq":
+                            ea, eb = self._unfold_for_order_check(eq_p.args[0]), self._unfold_for_order_check(eq_p.args[1])
+                            s_idx: int | None = None
+                            s_val: Expr | None = None
+                            if ea.op == "fold_acc" and int(ea.args[0]) == acc_tok and not uses_any_acc(eb) and not uses_row(eb):
+                                s_idx, s_val = int(ea.args[1]), eb
+                            elif eb.op == "fold_acc" and int(eb.args[0]) == acc_tok and not uses_any_acc(ea) and not uses_row(ea):
+                                s_idx, s_val = int(eb.args[1]), ea
+                            if s_idx is not None and s_val is not None and s_val == init_leaves[s_idx] and cand_leaves[s_idx] is not None:
+                                sub = parse_strict_order(rest_p)
+                                if sub is not None:
+                                    sub_keys, sub_sents = sub
+                                    c_lf = cand_leaves[s_idx]
+                                    assert c_lf is not None
+                                    return (sub_keys, [(None, c_lf, s_val)] + sub_sents)
+                    # Case 2: Lexicographic tie-break `(k1 > best.k1) or (k1 == best.k1 and rest)`
+                    for p_head, p_tie in ((d0, d1), (d1, d0)):
+                        head_res = parse_strict_order(p_head)
+                        if head_res is not None and len(head_res[0]) == 1 and p_tie.op == "and" and len(p_tie.args) == 2:
+                            hk_idx, h_cand, _ = head_res[0][0]
+                            t0, t1 = self._unfold_for_order_check(p_tie.args[0]), self._unfold_for_order_check(p_tie.args[1])
+                            for eq_t, next_ord_e in ((t0, t1), (t1, t0)):
+                                if eq_t.op == "eq":
+                                    ea, eb = self._unfold_for_order_check(eq_t.args[0]), self._unfold_for_order_check(eq_t.args[1])
+                                    eq_ok = (
+                                        (is_var(ea, "fold_acc", acc_tok, hk_idx) and eb == h_cand)
+                                        or (is_var(eb, "fold_acc", acc_tok, hk_idx) and ea == h_cand)
+                                    )
+                                    if eq_ok:
+                                        tail_res = parse_strict_order(next_ord_e)
+                                        if tail_res is not None:
+                                            return (head_res[0] + tail_res[0], head_res[1] + tail_res[1])
+                return None
+
+            parsed = parse_strict_order(core_cond)
+            if parsed is not None:
+                ord_keys, parsed_sents = parsed
+                if is_injective_key(tuple(ce for _, ce, _ in ord_keys)):
+                    active_g = _conjoin_all(filter_conjs)
+                    guarded_sents = tuple((_and_guard(active_g, sg), se, sv) for sg, se, sv in parsed_sents)
+                    return True, guarded_sents
+            return False, ()
+
+        ok_rec, rec_s = check_whole_record_minmax()
+        if ok_rec:
+            return True, rec_s
+
         def check_ac_expr(
             raw_b: Expr,
             self_kind: str,
             self_tok: int,
             self_idx: int,
             init_i: Expr | None,
-            sentinels: list[tuple[Expr, Expr]],
+            sentinels: list[tuple[Expr | None, Expr, Expr]],
             allow_map: bool,
+            active_guard: Expr | None = None,
         ) -> Any:
             b = self._unfold_for_order_check(raw_b)
             while b.op == "seq":
-                if _expr_uses_tok(b.args[0], self_kind, self_tok, self.folds):
+                if _expr_uses_tok(b.args[0], self_kind, self_tok, self.folds, self.local_exprs):
                     return None
                 b = self._unfold_for_order_check(b.args[1])
 
             def uses_self_tok(ex: Any) -> bool:
                 if isinstance(ex, Expr):
-                    return _expr_uses_tok(ex, self_kind, self_tok, self.folds)
+                    return _expr_uses_tok(ex, self_kind, self_tok, self.folds, self.local_exprs)
                 if isinstance(ex, tuple):
                     return any(uses_self_tok(a) for a in ex)
                 return False
@@ -2266,8 +2644,10 @@ class Lowerer:
 
             if b.op in ("and", "or"):
                 self_positions = [i for i, arg in enumerate(b.args) if is_var(arg, self_kind, self_tok, self_idx)]
-                if len(self_positions) == 1 and all(
-                    not uses_self_tok(arg) for i, arg in enumerate(b.args) if i != self_positions[0]
+                if (
+                    len(self_positions) == 1
+                    and all(not uses_self_tok(arg) for i, arg in enumerate(b.args) if i != self_positions[0])
+                    and all(arg.quint_total for arg in b.args[self_positions[0] + 1:])
                 ):
                     return b.op
             if b.op in ("iadd", "imul", "max", "min"):
@@ -2295,17 +2675,46 @@ class Lowerer:
             if b.op == "ite":
                 cond, t_br, e_br = self._unfold_for_order_check(b.args[0]), b.args[1], b.args[2]
                 if not uses_self_tok(cond):
+                    t_s: list[tuple[Expr | None, Expr, Expr]] = []
                     t_tag = check_ac_expr(
-                        t_br, self_kind, self_tok, self_idx, init_i, sentinels, allow_map
+                        t_br, self_kind, self_tok, self_idx, init_i, t_s, allow_map,
+                        active_guard=_and_guard(active_guard, cond),
                     )
                     if t_tag is None:
                         return None
+                    e_s: list[tuple[Expr | None, Expr, Expr]] = []
                     e_tag = check_ac_expr(
-                        e_br, self_kind, self_tok, self_idx, init_i, sentinels, allow_map
+                        e_br, self_kind, self_tok, self_idx, init_i, e_s, allow_map,
+                        active_guard=_and_guard(active_guard, make_not(cond)),
                     )
-                    return merge_tags(t_tag, e_tag)
+                    merged = merge_tags(t_tag, e_tag)
+                    if merged is not None:
+                        sentinels.extend(t_s)
+                        sentinels.extend(e_s)
+                    return merged
+                # Filtered AC reduction: `if (P(row) and Q(acc, row)) t else acc` <=> `if (P) (if (Q) t else acc) else acc`.
+                if cond.op == "and" and is_var(self._unfold_for_order_check(e_br), self_kind, self_tok, self_idx):
+                    acc_positions = [i for i, a in enumerate(cond.args) if uses_self_tok(a)]
+                    if len(acc_positions) == 1:
+                        acc_pos = acc_positions[0]
+                        if all(a.quint_total for a in cond.args[acc_pos + 1:]):
+                            filter_parts = [a for i, a in enumerate(cond.args) if i != acc_pos]
+                            next_g = _and_guard(active_guard, _conjoin_all(filter_parts))
+                            return check_ac_expr(
+                                Expr(b.ty, "ite", (cond.args[acc_pos], t_br, e_br)),
+                                self_kind,
+                                self_tok,
+                                self_idx,
+                                init_i,
+                                sentinels,
+                                allow_map,
+                                active_guard=next_g,
+                            )
                 if cond.op in ("ilt", "ilte", "igt", "igte"):
-                    ca, cb = cond.args[0], cond.args[1]
+                    ca = self._unfold_for_order_check(cond.args[0])
+                    cb = self._unfold_for_order_check(cond.args[1])
+                    t_u = self._unfold_for_order_check(t_br)
+                    e_u = self._unfold_for_order_check(e_br)
                     other: Expr | None = None
                     acc_is_left = False
                     if is_var(ca, self_kind, self_tok, self_idx) and not uses_self_tok(cb):
@@ -2316,39 +2725,62 @@ class Lowerer:
                         acc_is_left = False
                     if other is not None:
                         is_lt_like = cond.op in ("ilt", "ilte")
-                        # acc_smaller_when_true: True iff cond==true means acc <= other
+                        is_non_strict = cond.op in ("ilte", "igte")
+                        # acc_smaller_when_true: True iff cond==true means acc <= other (or acc < other)
                         acc_smaller_when_true = is_lt_like if acc_is_left else (not is_lt_like)
-                        if t_br == other and is_var(e_br, self_kind, self_tok, self_idx):
+                        if t_u == other and is_var(e_u, self_kind, self_tok, self_idx):
                             return "max" if acc_smaller_when_true else "min"
-                        if is_var(t_br, self_kind, self_tok, self_idx) and e_br == other:
+                        if is_var(t_u, self_kind, self_tok, self_idx) and e_u == other:
                             return "min" if acc_smaller_when_true else "max"
+                        # `if (c >= acc) c + 1 else acc` == `max(acc, c + 1)`
+                        # `if (acc > c) acc else c + 1` == `max(acc, c + 1)`
+                        if acc_smaller_when_true and is_non_strict and is_expr_plus_const(t_u, other, 1) and is_var(e_u, self_kind, self_tok, self_idx):
+                            return "max"
+                        if (not acc_smaller_when_true) and (not is_non_strict) and is_var(t_u, self_kind, self_tok, self_idx) and is_expr_plus_const(e_u, other, 1):
+                            return "max"
+                        # `if (c <= acc) c - 1 else acc` == `min(acc, c - 1)`
+                        # `if (acc < c) acc else c - 1` == `min(acc, c - 1)`
+                        if (not acc_smaller_when_true) and is_non_strict and is_expr_plus_const(t_u, other, -1) and is_var(e_u, self_kind, self_tok, self_idx):
+                            return "min"
+                        if acc_smaller_when_true and (not is_non_strict) and is_var(t_u, self_kind, self_tok, self_idx) and is_expr_plus_const(e_u, other, -1):
+                            return "min"
                 if (
                     init_i is not None
                     and cond.op == "or"
                     and len(cond.args) == 2
-                    and is_var(e_br, self_kind, self_tok, self_idx)
+                    and is_var(self._unfold_for_order_check(e_br), self_kind, self_tok, self_idx)
                     and not uses_self_tok(t_br)
                 ):
+                    t_u = self._unfold_for_order_check(t_br)
                     d0, d1 = self._unfold_for_order_check(cond.args[0]), self._unfold_for_order_check(cond.args[1])
                     for eq_part, cmp_part in ((d0, d1), (d1, d0)):
                         if eq_part.op == "eq" and cmp_part.op in ("ilt", "ilte", "igt", "igte"):
-                            ea, eb = eq_part.args[0], eq_part.args[1]
+                            ea, eb = self._unfold_for_order_check(eq_part.args[0]), self._unfold_for_order_check(eq_part.args[1])
                             s_cand: Expr | None = None
                             if is_var(ea, self_kind, self_tok, self_idx) and not uses_self_tok(eb) and not uses_row(eb):
                                 s_cand = eb
                             elif is_var(eb, self_kind, self_tok, self_idx) and not uses_self_tok(ea) and not uses_row(ea):
                                 s_cand = ea
                             if s_cand is not None and s_cand == init_i:
-                                ca, cb = cmp_part.args[0], cmp_part.args[1]
+                                ca, cb = self._unfold_for_order_check(cmp_part.args[0]), self._unfold_for_order_check(cmp_part.args[1])
                                 is_lt_like = cmp_part.op in ("ilt", "ilte")
-                                if is_var(ca, self_kind, self_tok, self_idx) and cb == t_br:
-                                    sentinels.append((t_br, s_cand))
+                                if is_var(ca, self_kind, self_tok, self_idx) and cb == t_u:
+                                    sentinels.append((active_guard, t_u, s_cand))
                                     return ("sentinel_max" if is_lt_like else "sentinel_min", s_cand)
-                                if is_var(cb, self_kind, self_tok, self_idx) and ca == t_br:
-                                    sentinels.append((t_br, s_cand))
+                                if is_var(cb, self_kind, self_tok, self_idx) and ca == t_u:
+                                    sentinels.append((active_guard, t_u, s_cand))
                                     return ("sentinel_min" if is_lt_like else "sentinel_max", s_cand)
 
             if allow_map and self_kind == "fold_acc":
+                if b.op == "list_replace_at":
+                    xs_e, idx_e, elem_leaves = b.args[0], self._unfold_for_order_check(b.args[1]), b.args[2]
+                    if (
+                        is_var(xs_e, self_kind, self_tok, self_idx)
+                        and not uses_any_acc(idx_e)
+                        and is_injective_key((idx_e,))
+                        and all(only_reads_self_list_at_idx(ve, self_idx, idx_e) for ve in elem_leaves)
+                    ):
+                        return ("list_inj", idx_e)
                 if b.op in ("map_put", "map_set"):
                     m_e, k_leaves, v_leaves = b.args[0], b.args[1], b.args[2]
                     if is_var(m_e, self_kind, self_tok, self_idx) and all(not uses_any_acc(ke) for ke in k_leaves):
@@ -2357,7 +2789,7 @@ class Lowerer:
                         ):
                             return ("map_inj", k_leaves)
                         if all(not uses_any_acc(ve) and not uses_row(ve) for ve in v_leaves):
-                            return ("map_const", v_leaves)
+                            return ("map_const", b.op, v_leaves)
                 if b.op == "map_set_by":
                     m_e, k_leaves, mtok, v_leaves = b.args[0], b.args[1], int(b.args[2]), b.args[3]
                     if (
@@ -2367,7 +2799,7 @@ class Lowerer:
                     ):
                         if is_injective_key(k_leaves):
                             return ("map_inj", k_leaves)
-                        sub_s: list[tuple[Expr, Expr]] = []
+                        sub_s: list[tuple[Expr | None, Expr, Expr]] = []
                         sub_tags = tuple(
                             check_ac_expr(ve, "map_val_leaf", mtok, j, None, sub_s, allow_map=False)
                             for j, ve in enumerate(v_leaves)
@@ -2377,7 +2809,7 @@ class Lowerer:
 
             return None
 
-        sentinels: list[tuple[Expr, Expr]] = []
+        sentinels: list[tuple[Expr | None, Expr, Expr]] = []
         for idx, (bl, il) in enumerate(zip(body_leaves, init_leaves)):
             if check_ac_expr(bl, "fold_acc", acc_tok, idx, il, sentinels, allow_map=True) is None:
                 return False, ()
@@ -2499,6 +2931,7 @@ class Lowerer:
         tb: _TreeBuilder,
         checks: list[tuple[str, Expr]],
         writes: dict[str, Val],
+        flushed_writes: frozenset[str] = frozenset(),
     ) -> int:
         require(
             writes.keys() == self.state.keys(),
@@ -2507,18 +2940,41 @@ class Lowerer:
         assigns: list[tuple[SlotSpec, Expr]] = []
         eff_checks: list[tuple[str, Expr]] = list(checks)
         for vname, _ in self.state_vars:
-            for eff in val_effects(writes[vname]):
-                eff_checks.append(("assert", Expr(BOOL_T, "seq", (eff, con(BOOL_T, 1)))))
+            if vname not in flushed_writes:
+                for eff in val_effects(writes[vname]):
+                    eff_checks.append(("assert", Expr(BOOL_T, "seq", (eff, con(BOOL_T, 1)))))
             assigns.extend(self._flatten_assign(self.state[vname], writes[vname]))
         pid = tb.add_plan(Plan(steps=tuple(eff_checks), assigns=tuple(assigns)))
         return tb.add_node("leaf", (pid,))
 
-    def _check_no_partial_writes_before_control(self, writes: dict[str, Val]) -> None:
+    def _flush_partial_writes(
+        self,
+        checks: list[tuple[str, Expr]],
+        writes: dict[str, Val],
+        flushed_writes: frozenset[str],
+    ) -> tuple[list[tuple[str, Expr]], frozenset[str]]:
+        """Force partial RHS traps of pending writes in exact lexical order before control ops."""
+        new_checks = list(checks)
+        new_flushed = set(flushed_writes)
+        seen_ids: set[int] = set()
+        seen_row_keys: set[tuple[str, int]] = set()
         for vname, rhs_val in writes.items():
-            require(
-                quint_total_val(rhs_val),
-                f"partial assignment to {vname} precedes guard/assert in actionAll",
-            )
+            if vname in new_flushed:
+                continue
+            if quint_total_val(rhs_val):
+                continue
+            for pe in _partial_leaves(rhs_val):
+                if id(pe) in seen_ids:
+                    continue
+                if pe.op in ("map_get_leaf", "set_at_leaf", "list_nth_leaf", "list_head_leaf"):
+                    rk = (pe.op, id(pe.args[0]))
+                    if rk in seen_row_keys:
+                        continue
+                    seen_row_keys.add(rk)
+                seen_ids.add(id(pe))
+                new_checks.append(("assert", Expr(BOOL_T, "seq", (pe, con(BOOL_T, 1)))))
+            new_flushed.add(vname)
+        return new_checks, frozenset(new_flushed)
 
     def _build_tree_cps(
         self,
@@ -2528,19 +2984,26 @@ class Lowerer:
         cont: tuple[tuple[dict[str, Any], dict[str, Val]], ...],
         checks: list[tuple[str, Expr]],
         writes: dict[str, Val],
+        flushed_writes: frozenset[str] = frozenset(),
     ) -> int:
         k = x["kind"]
 
-        def wrap_checks(child_id: int) -> int:
-            if not checks:
+        def wrap_checks(chk_list: list[tuple[str, Expr]], child_id: int) -> int:
+            if not chk_list:
                 return child_id
-            return tb.add_node("guard", (tuple(checks), child_id))
+            return tb.add_node("guard", (tuple(chk_list), child_id))
 
-        def finish_step(next_checks: list[tuple[str, Expr]], next_writes: dict[str, Val]) -> int:
+        def finish_step(
+            next_checks: list[tuple[str, Expr]],
+            next_writes: dict[str, Val],
+            next_flushed: frozenset[str],
+        ) -> int:
             if cont:
                 nxt_node, nxt_env = cont[0]
-                return self._build_tree_cps(tb, nxt_node, nxt_env, cont[1:], next_checks, next_writes)
-            return self._make_leaf_node(tb, next_checks, next_writes)
+                return self._build_tree_cps(
+                    tb, nxt_node, nxt_env, cont[1:], next_checks, next_writes, next_flushed
+                )
+            return self._make_leaf_node(tb, next_checks, next_writes, next_flushed)
 
         if k == "let":
             d = x["opdef"]
@@ -2548,7 +3011,7 @@ class Lowerer:
             name = d["name"]
             expr = d["expr"]
             if q == "nondet":
-                self._check_no_partial_writes_before_control(writes)
+                cur_checks, cur_flushed = self._flush_partial_writes(checks, writes, flushed_writes)
                 require(
                     expr.get("kind") == "app" and expr.get("opcode") == "oneOf",
                     "only finite oneOf supported in nondet",
@@ -2567,124 +3030,145 @@ class Lowerer:
                         new_env = dict(env)
                         if name != "_":
                             new_env[name] = empty_map_val
-                        return self._build_tree_cps(tb, x["expr"], new_env, cont, checks, writes)
+                        return self._build_tree_cps(tb, x["expr"], new_env, cont, cur_checks, writes, cur_flushed)
                 dom = self._lower_domain(dom_arg, env)
                 if dom is None:
                     dead = tb.add_node("any", ())
-                    return wrap_checks(dead)
+                    return wrap_checks(cur_checks, dead)
                 pidx = tb.alloc_pick(name if name != "_" else "pick")
                 pval = self._pick_val(dom, pidx)
                 new_env = dict(env)
                 if name != "_":
                     new_env[name] = pval
-                child_id = self._build_tree_cps(tb, x["expr"], new_env, cont, [], writes)
+                child_id = self._build_tree_cps(tb, x["expr"], new_env, cont, [], writes, cur_flushed)
                 pick_node = tb.add_node("pick", (pidx, dom, child_id))
-                return wrap_checks(pick_node)
+                return wrap_checks(cur_checks, pick_node)
             if q in ("def", "puredef", "action") and expr.get("kind") == "lambda":
                 new_env = dict(env)
                 if name != "_":
-                    new_env[name] = ClosureVal(expr, tuple(env.items()), is_action=(q == "action"))
-                return self._build_tree_cps(tb, x["expr"], new_env, cont, checks, writes)
+                    new_env[name] = ClosureVal(
+                        expr, tuple(env.items()), is_action=(q == "action"), lexical_defs=self._lexical_defs
+                    )
+                return self._build_tree_cps(tb, x["expr"], new_env, cont, checks, writes, flushed_writes)
             require(q in ("val", "pureval"), f"unsupported action let qualifier: {q}")
             bound = self.value(expr, env)
             new_env = dict(env)
             if name != "_":
                 new_env[name] = bound
-            return self._build_tree_cps(tb, x["expr"], new_env, cont, checks, writes)
+            return self._build_tree_cps(tb, x["expr"], new_env, cont, checks, writes, flushed_writes)
 
         if k == "name":
             n = x["name"]
-            if n in env and is_closure(env[n]) and env[n].is_action:  # type: ignore[union-attr]
+            if n in env and is_closure(env[n]):
                 cl = env[n]
                 assert isinstance(cl, ClosureVal)
+                require(len(self._dyn_call_stack) < MAX_CALL_DEPTH, "closure call depth exceeded")
                 body, b_env, eager = self._bind_lambda(cl.lam, [], dict(cl.env), "<action-closure>")
-                if eager:
-                    self._check_no_partial_writes_before_control(writes)
+                cur_checks, cur_flushed = (
+                    self._flush_partial_writes(checks, writes, flushed_writes) if eager else (checks, flushed_writes)
+                )
                 pre = [("assert", Expr(BOOL_T, "seq", (eff, con(BOOL_T, 1)))) for eff in eager]
-                self._call_stack.append("<closure>")
+                prev_lex = self._lexical_defs
+                self._lexical_defs = cl.lexical_defs
+                self._dyn_call_stack.append("<closure>")
                 try:
-                    return self._build_tree_cps(tb, body, b_env, cont, checks + pre, writes)
+                    return self._build_tree_cps(tb, body, b_env, cont, cur_checks + pre, writes, cur_flushed)
                 finally:
-                    self._call_stack.pop()
+                    self._dyn_call_stack.pop()
+                    self._lexical_defs = prev_lex
             if n not in env and n in self.defs and self.defs[n].get("qualifier") == "action":
                 body, b_env, eager = self._bind(n, [])
-                if eager:
-                    self._check_no_partial_writes_before_control(writes)
+                cur_checks, cur_flushed = (
+                    self._flush_partial_writes(checks, writes, flushed_writes) if eager else (checks, flushed_writes)
+                )
                 pre = [("assert", Expr(BOOL_T, "seq", (eff, con(BOOL_T, 1)))) for eff in eager]
-                self._call_stack.append(n)
+                prev_lex = self._lexical_defs
+                self._lexical_defs = prev_lex | {n}
+                self._dyn_call_stack.append(n)
                 try:
-                    return self._build_tree_cps(tb, body, b_env, cont, checks + pre, writes)
+                    return self._build_tree_cps(tb, body, b_env, cont, cur_checks + pre, writes, cur_flushed)
                 finally:
-                    self._call_stack.pop()
+                    self._dyn_call_stack.pop()
+                    self._lexical_defs = prev_lex
 
         if k == "app":
             op = x["opcode"]
             a = x["args"]
-            if op in env and is_closure(env[op]) and env[op].is_action:  # type: ignore[union-attr]
+            if op in env and is_closure(env[op]):
                 cl = env[op]
                 assert isinstance(cl, ClosureVal)
+                require(len(self._dyn_call_stack) < MAX_CALL_DEPTH, "closure call depth exceeded")
                 arg_vals = [self.value(v, env) for v in a]
                 body, b_env, eager = self._bind_lambda(cl.lam, arg_vals, dict(cl.env), "<action-closure>")
-                if eager:
-                    self._check_no_partial_writes_before_control(writes)
+                cur_checks, cur_flushed = (
+                    self._flush_partial_writes(checks, writes, flushed_writes) if eager else (checks, flushed_writes)
+                )
                 pre = [("assert", Expr(BOOL_T, "seq", (eff, con(BOOL_T, 1)))) for eff in eager]
-                self._call_stack.append("<closure>")
+                prev_lex = self._lexical_defs
+                self._lexical_defs = cl.lexical_defs
+                self._dyn_call_stack.append("<closure>")
                 try:
-                    return self._build_tree_cps(tb, body, b_env, cont, checks + pre, writes)
+                    return self._build_tree_cps(tb, body, b_env, cont, cur_checks + pre, writes, cur_flushed)
                 finally:
-                    self._call_stack.pop()
+                    self._dyn_call_stack.pop()
+                    self._lexical_defs = prev_lex
             if op not in env and op in self.defs and self.defs[op].get("qualifier") == "action":
                 arg_vals = [self.value(v, env) for v in a]
                 body, b_env, eager = self._bind(op, arg_vals)
-                if eager:
-                    self._check_no_partial_writes_before_control(writes)
+                cur_checks, cur_flushed = (
+                    self._flush_partial_writes(checks, writes, flushed_writes) if eager else (checks, flushed_writes)
+                )
                 pre = [("assert", Expr(BOOL_T, "seq", (eff, con(BOOL_T, 1)))) for eff in eager]
-                self._call_stack.append(op)
+                prev_lex = self._lexical_defs
+                self._lexical_defs = prev_lex | {op}
+                self._dyn_call_stack.append(op)
                 try:
-                    return self._build_tree_cps(tb, body, b_env, cont, checks + pre, writes)
+                    return self._build_tree_cps(tb, body, b_env, cont, cur_checks + pre, writes, cur_flushed)
                 finally:
-                    self._call_stack.pop()
+                    self._dyn_call_stack.pop()
+                    self._lexical_defs = prev_lex
             if op == "assign":
                 require(a[0].get("kind") == "name", "assign target must be state var")
                 vname = a[0]["name"]
                 require(vname in self.state, f"assign to unknown var: {vname}")
                 require(vname not in writes, "multiple writes to same var in actionAll")
                 rhs = coerce_empty(self.value(a[1], env), self.state[vname])
-                return finish_step(checks, {**writes, vname: rhs})
+                return finish_step(checks, {**writes, vname: rhs}, flushed_writes)
             if op == "assert":
-                self._check_no_partial_writes_before_control(writes)
+                cur_checks, cur_flushed = self._flush_partial_writes(checks, writes, flushed_writes)
                 cond = self.value(a[0], env)
                 require(is_scalar_expr(cond, "bool"), "assert requires bool")
                 assert isinstance(cond, Expr)
-                return finish_step(checks + [("assert", cond)], writes)
+                return finish_step(cur_checks + [("assert", cond)], writes, cur_flushed)
             if op == "actionAll":
                 if not a:
-                    return finish_step(checks, writes)
+                    return finish_step(checks, writes, flushed_writes)
                 new_cont = tuple((c, env) for c in a[1:]) + cont
-                return self._build_tree_cps(tb, a[0], env, new_cont, checks, writes)
+                return self._build_tree_cps(tb, a[0], env, new_cont, checks, writes, flushed_writes)
             if op == "actionAny":
+                cur_checks, cur_flushed = self._flush_partial_writes(checks, writes, flushed_writes)
                 if not a:
-                    self._check_no_partial_writes_before_control(writes)
-                    return wrap_checks(tb.add_node("any", ()))
+                    return wrap_checks(cur_checks, tb.add_node("any", ()))
                 if len(a) == 1:
-                    return self._build_tree_cps(tb, a[0], env, cont, checks, writes)
+                    return self._build_tree_cps(tb, a[0], env, cont, cur_checks, writes, cur_flushed)
                 children = tuple(
-                    self._build_tree_cps(tb, child, env, cont, [], writes) for child in a
+                    self._build_tree_cps(tb, child, env, cont, [], writes, cur_flushed) for child in a
                 )
-                return wrap_checks(tb.add_node("any", children))
+                return wrap_checks(cur_checks, tb.add_node("any", children))
             if op == "ite":
+                cur_checks, cur_flushed = self._flush_partial_writes(checks, writes, flushed_writes)
                 cond = self.value(a[0], env)
                 require(is_scalar_expr(cond, "bool"), "action ite condition must be bool")
                 assert isinstance(cond, Expr)
-                left_id = self._build_tree_cps(tb, a[1], env, cont, [], writes)
-                right_id = self._build_tree_cps(tb, a[2], env, cont, [], writes)
-                return wrap_checks(tb.add_node("branch", (cond, left_id, right_id)))
+                left_id = self._build_tree_cps(tb, a[1], env, cont, [], writes, cur_flushed)
+                right_id = self._build_tree_cps(tb, a[2], env, cont, [], writes, cur_flushed)
+                return wrap_checks(cur_checks, tb.add_node("branch", (cond, left_id, right_id)))
 
-        self._check_no_partial_writes_before_control(writes)
+        cur_checks, cur_flushed = self._flush_partial_writes(checks, writes, flushed_writes)
         guard = self.value(x, env)
         require(is_scalar_expr(guard, "bool"), f"expected bool guard in action, got {k}")
         assert isinstance(guard, Expr)
-        return finish_step(checks + [("guard", guard)], writes)
+        return finish_step(cur_checks + [("guard", guard)], writes, cur_flushed)
 
     def build_action_tree(self, x: dict[str, Any], env: dict[str, Val] | None = None) -> ActionTree:
         tb = _TreeBuilder(max_nodes=max(MAX_TREE_NODES, self.max_plans * 16))
@@ -2791,21 +3275,29 @@ class Lowerer:
         """Expand small static init trees (e.g. any { ... } or small literal oneOf) into concrete Plans."""
         plans: list[Plan] = []
 
-        def walk(node: dict[str, Any], env: dict[str, Val], checks: list[tuple[str, Expr]], writes: dict[str, Val], cont: tuple[tuple[dict[str, Any], dict[str, Val]], ...]) -> None:
+        def walk(
+            node: dict[str, Any],
+            env: dict[str, Val],
+            checks: list[tuple[str, Expr]],
+            writes: dict[str, Val],
+            cont: tuple[tuple[dict[str, Any], dict[str, Val]], ...],
+            flushed_writes: frozenset[str] = frozenset(),
+        ) -> None:
             require(len(plans) <= 16, "directed test starts with too many nondeterministic init branches")
             k = node["kind"]
 
-            def done_step(nc: list[tuple[str, Expr]], nw: dict[str, Val]) -> None:
+            def done_step(nc: list[tuple[str, Expr]], nw: dict[str, Val], nf: frozenset[str]) -> None:
                 if cont:
-                    walk(cont[0][0], cont[0][1], nc, nw, cont[1:])
+                    walk(cont[0][0], cont[0][1], nc, nw, cont[1:], nf)
                 else:
                     require(nw.keys() == self.state.keys(), "incomplete init assignment")
                     assigns: list[tuple[SlotSpec, Expr]] = []
                     eff_checks: list[tuple[str, Expr]] = []
                     for vn, _ in self.state_vars:
                         rhs_v = nw[vn]
-                        for eff in val_effects(rhs_v):
-                            eff_checks.append(("assert", Expr(BOOL_T, "seq", (eff, con(BOOL_T, 1)))))
+                        if vn not in nf:
+                            for eff in val_effects(rhs_v):
+                                eff_checks.append(("assert", Expr(BOOL_T, "seq", (eff, con(BOOL_T, 1)))))
                         assigns.extend(self._flatten_assign(self.state[vn], rhs_v))
                     p = Plan(steps=tuple(nc) + tuple(eff_checks), assigns=tuple(assigns))
                     if p not in plans:
@@ -2815,6 +3307,7 @@ class Lowerer:
                 d = node["opdef"]
                 q = d.get("qualifier")
                 if q == "nondet":
+                    cur_checks, cur_flushed = self._flush_partial_writes(checks, writes, flushed_writes)
                     ex = d["expr"]
                     require(ex.get("kind") == "app" and ex.get("opcode") == "oneOf", "only oneOf in init")
                     dom_ast = ex["args"][0]
@@ -2832,7 +3325,7 @@ class Lowerer:
                             new_env = dict(env)
                             if d["name"] != "_":
                                 new_env[d["name"]] = sub_set
-                            walk(node["expr"], new_env, checks, writes, cont)
+                            walk(node["expr"], new_env, cur_checks, writes, cont, cur_flushed)
                         return
                     dom_v = self.value(dom_ast, env)
                     require(is_set_expr(dom_v), "oneOf requires Set")
@@ -2844,18 +3337,23 @@ class Lowerer:
                         new_env = dict(env)
                         if d["name"] != "_":
                             new_env[d["name"]] = c_val
-                        walk(node["expr"], new_env, checks, writes, cont)
+                        walk(node["expr"], new_env, cur_checks, writes, cont, cur_flushed)
                     return
                 require(q in ("val", "pureval"), f"unsupported init let: {q}")
                 new_env = dict(env)
                 if d["name"] != "_":
                     new_env[d["name"]] = self.value(d["expr"], env)
-                walk(node["expr"], new_env, checks, writes, cont)
+                walk(node["expr"], new_env, checks, writes, cont, flushed_writes)
                 return
             if k == "name" and node["name"] not in env and node["name"] in self.defs and self.defs[node["name"]].get("qualifier") == "action":
                 body, b_env, eager = self._bind(node["name"], [])
+                cur_checks, cur_flushed = (
+                    self._flush_partial_writes(checks, writes, flushed_writes)
+                    if eager
+                    else (checks, flushed_writes)
+                )
                 pre = [("assert", Expr(BOOL_T, "seq", (eff, con(BOOL_T, 1)))) for eff in eager]
-                walk(body, b_env, checks + pre, writes, cont)
+                walk(body, b_env, cur_checks + pre, writes, cont, cur_flushed)
                 return
             if k == "app":
                 op = node["opcode"]
@@ -2863,41 +3361,50 @@ class Lowerer:
                 if op not in env and op in self.defs and self.defs[op].get("qualifier") == "action":
                     arg_vals = [self.value(v, env) for v in a]
                     body, b_env, eager = self._bind(op, arg_vals)
+                    cur_checks, cur_flushed = (
+                        self._flush_partial_writes(checks, writes, flushed_writes)
+                        if eager
+                        else (checks, flushed_writes)
+                    )
                     pre = [("assert", Expr(BOOL_T, "seq", (eff, con(BOOL_T, 1)))) for eff in eager]
-                    walk(body, b_env, checks + pre, writes, cont)
+                    walk(body, b_env, cur_checks + pre, writes, cont, cur_flushed)
                     return
                 if op == "assign":
                     vn = a[0]["name"]
                     rhs = coerce_empty(self.value(a[1], env), self.state[vn])
-                    done_step(checks, {**writes, vn: rhs})
+                    done_step(checks, {**writes, vn: rhs}, flushed_writes - {vn})
                     return
                 if op == "assert":
+                    cur_checks, cur_flushed = self._flush_partial_writes(checks, writes, flushed_writes)
                     cond = self.value(a[0], env)
                     assert isinstance(cond, Expr)
-                    done_step(checks + [("assert", cond)], writes)
+                    done_step(cur_checks + [("assert", cond)], writes, cur_flushed)
                     return
                 if op == "actionAll":
                     if not a:
-                        done_step(checks, writes)
+                        done_step(checks, writes, flushed_writes)
                     else:
-                        walk(a[0], env, checks, writes, tuple((c, env) for c in a[1:]) + cont)
+                        walk(a[0], env, checks, writes, tuple((c, env) for c in a[1:]) + cont, flushed_writes)
                     return
                 if op == "actionAny":
+                    cur_checks, cur_flushed = self._flush_partial_writes(checks, writes, flushed_writes)
                     for child in a:
-                        walk(child, env, list(checks), dict(writes), cont)
+                        walk(child, env, list(cur_checks), dict(writes), cont, cur_flushed)
                     return
                 if op == "ite":
+                    cur_checks, cur_flushed = self._flush_partial_writes(checks, writes, flushed_writes)
                     cond = self.value(a[0], env)
                     assert isinstance(cond, Expr)
-                    walk(a[1], env, checks + [("guard", cond)], dict(writes), cont)
-                    walk(a[2], env, checks + [("guard", make_not(cond))], dict(writes), cont)
+                    walk(a[1], env, cur_checks + [("guard", cond)], dict(writes), cont, cur_flushed)
+                    walk(a[2], env, cur_checks + [("guard", make_not(cond))], dict(writes), cont, cur_flushed)
                     return
+            cur_checks, cur_flushed = self._flush_partial_writes(checks, writes, flushed_writes)
             g = self.value(node, env)
             require(is_scalar_expr(g, "bool"), "expected bool guard in init")
             assert isinstance(g, Expr)
-            done_step(checks + [("guard", g)], writes)
+            done_step(cur_checks + [("guard", g)], writes, cur_flushed)
 
-        walk({"kind": "name", "name": self.init_def_name}, {}, [], {}, ())
+        walk({"kind": "name", "name": self.init_def_name}, {}, [], {}, (), frozenset())
         require(1 <= len(plans) <= 16, f"unsupported nondet init branch count in directed test ({len(plans)})")
         return plans
 
@@ -3079,30 +3586,43 @@ class Lowerer:
             for case_expr, case_env in expanded_inputs:
                 steps = seq(case_expr, case_env, frozenset({raw_name}))
                 require(bool(steps), f"empty test {disp_name}")
-                case_variants: list[list[DirectedStep]]
-                if steps[0].kind == "init":
-                    if init_is_det:
-                        case_variants = [steps]
+                case_variants: list[list[DirectedStep]] = [[]]
+                for s_pos, raw_st in enumerate(steps):
+                    if raw_st.kind == "init":
+                        if init_is_det:
+                            for cv in case_variants:
+                                cv.append(raw_st)
+                        else:
+                            sips = get_static_init_plans()
+                            next_variants: list[list[DirectedStep]] = []
+                            for cv in case_variants:
+                                for sip in sips:
+                                    next_variants.append(
+                                        cv + [DirectedStep("nondet_init_branch", sip, from_reps=raw_st.from_reps)]
+                                    )
+                                    require(
+                                        total_cases + len(next_variants) <= 32,
+                                        f"too many expanded cases in test {disp_name}",
+                                    )
+                            case_variants = next_variants
+                    elif s_pos == 0 and raw_st.kind == "action":
+                        t0: ActionTree = raw_st.payload
+                        step0 = raw_st
+                        if self._is_tree_deterministic(t0) and not self._tree_has_state_dep(t0):
+                            # Collect any guard checks above the single leaf plan.
+                            top_checks: list[tuple[str, Expr]] = []
+                            cur_idx = t0.root
+                            while t0.nodes[cur_idx].kind == "guard":
+                                top_checks.extend(t0.nodes[cur_idx].payload[0])
+                                cur_idx = t0.nodes[cur_idx].payload[1]
+                            p0 = t0.plans[t0.nodes[cur_idx].payload[0]]
+                            merged_p0 = Plan(steps=tuple(top_checks) + p0.steps, assigns=p0.assigns)
+                            step0 = DirectedStep("custom_init", merged_p0, from_reps=raw_st.from_reps)
+                        for cv in case_variants:
+                            cv.append(step0)
                     else:
-                        sips = get_static_init_plans()
-                        case_variants = [
-                            [DirectedStep("nondet_init_branch", sip)] + steps[1:] for sip in sips
-                        ]
-                elif steps[0].kind == "action":
-                    t0: ActionTree = steps[0].payload
-                    if self._is_tree_deterministic(t0) and not self._tree_has_state_dep(t0):
-                        # Collect any guard checks above the single leaf plan.
-                        top_checks: list[tuple[str, Expr]] = []
-                        cur_idx = t0.root
-                        while t0.nodes[cur_idx].kind == "guard":
-                            top_checks.extend(t0.nodes[cur_idx].payload[0])
-                            cur_idx = t0.nodes[cur_idx].payload[1]
-                        p0 = t0.plans[t0.nodes[cur_idx].payload[0]]
-                        merged_p0 = Plan(steps=tuple(top_checks) + p0.steps, assigns=p0.assigns)
-                        steps[0] = DirectedStep("custom_init", merged_p0)
-                    case_variants = [steps]
-                else:
-                    case_variants = [steps]
+                        for cv in case_variants:
+                            cv.append(raw_st)
 
                 grp_variants: list[tuple[DirectedStep, ...]] = []
                 for variant in case_variants:
@@ -3111,10 +3631,6 @@ class Lowerer:
                         f"test {disp_name} must start with init",
                     )
                     for s_idx, st in enumerate(variant[1:], start=1):
-                        require(
-                            st.kind not in ("init", "custom_init", "nondet_init_branch"),
-                            f"non-initial init inside test {disp_name} unsupported",
-                        )
                         if st.kind == "action":
                             dtree: ActionTree = st.payload
                             root_nd = dtree.nodes[dtree.root]
@@ -3126,6 +3642,49 @@ class Lowerer:
                                 raise Unsupported(
                                     f"unguarded nondeterministic filter pick inside directed test {disp_name} unsupported"
                                 )
+                            if not expect_fail and len(dtree.pick_names) >= 2:
+                                cur_i = dtree.root
+                                while dtree.nodes[cur_i].kind == "guard":
+                                    cur_i = dtree.nodes[cur_i].payload[1]
+                                p_doms: list[Domain] = []
+                                while dtree.nodes[cur_i].kind == "pick":
+                                    p_doms.append(dtree.nodes[cur_i].payload[1])
+                                    cur_i = dtree.nodes[cur_i].payload[2]
+                                if len(p_doms) >= 2 and dtree.nodes[cur_i].kind == "leaf":
+                                    def _uses_pick(x: Any) -> bool:
+                                        if isinstance(x, Expr):
+                                            if x.op == "pick_index":
+                                                return True
+                                            return any(_uses_pick(a) for a in x.args)
+                                        if isinstance(x, tuple):
+                                            return any(_uses_pick(a) for a in x)
+                                        return False
+                                    leaf_plans = [dtree.plans[pid] for pid in dtree.nodes[cur_i].payload]
+                                    has_pick_guard = any(
+                                        ck == "guard" and _uses_pick(ce)
+                                        for lp in leaf_plans
+                                        for ck, ce in lp.steps
+                                    )
+                                    has_pick_assign = any(
+                                        _uses_pick(rhs)
+                                        for lp in leaf_plans
+                                        for _, rhs in lp.assigns
+                                    )
+                                    has_multi_dom = any(
+                                        d.kind == "set"
+                                        and (
+                                            d.xs.op == "set_filter"
+                                            or (
+                                                self._eval_const_int(Expr(INT_T, "set_size", (d.xs,))) is not None
+                                                and (self._eval_const_int(Expr(INT_T, "set_size", (d.xs,))) or 0) >= 2
+                                            )
+                                        )
+                                        for d in p_doms
+                                    )
+                                    if not has_pick_guard and has_pick_assign and has_multi_dom:
+                                        raise Unsupported(
+                                            f"unguarded multi-pick nondeterministic step inside directed test {disp_name} unsupported"
+                                        )
                         if st.kind == "fail_action":
                             require(
                                 s_idx == len(variant) - 1,
@@ -3149,6 +3708,7 @@ class Lowerer:
 
     def _validate_concrete_types(self, model: LoweredModel) -> None:
         seen: set[int] = set()
+        lo_i, hi_i = (I128_MIN, I128_MAX) if model.int_width == 128 else (I64_MIN, I64_MAX)
 
         def walk(x: Any) -> None:
             if isinstance(x, Expr):
@@ -3161,6 +3721,14 @@ class Lowerer:
                         is_concrete_type(x.ty),
                         f"unresolved polymorphic empty collection in op {x.op!r}: {x.ty}",
                     )
+                elif isinstance(x.ty, CompoundRefT):
+                    require(
+                        is_concrete_type(x.ty.schema),
+                        f"unresolved polymorphic compound ref in op {x.op!r}: {x.ty.schema}",
+                    )
+                if x.op == "const" and x.ty == INT_T:
+                    v = int(x.args[0])
+                    require(lo_i <= v <= hi_i, f"integer constant out of i{model.int_width} range: {v}")
                 for a in x.args:
                     walk(a)
             elif isinstance(x, Plan):
@@ -3187,18 +3755,32 @@ class Lowerer:
                 for a in x:
                     walk(a)
 
+        for _, vty in model.state_vars:
+            require(is_concrete_type(vty), f"unresolved polymorphic state var type: {vty}")
+        for rt in model.row_types.values():
+            require(is_concrete_type(rt), f"unresolved polymorphic row type: {rt}")
+        for at in model.acc_types.values():
+            require(is_concrete_type(at), f"unresolved polymorphic acc type: {at}")
+        for lt in model.local_types.values():
+            require(is_concrete_type(lt), f"unresolved polymorphic local type: {lt}")
+        for h in model.helpers.values():
+            for pt in h.param_types:
+                require(is_concrete_type(pt), f"unresolved polymorphic helper param type: {pt}")
+            require(is_concrete_type(h.ret_type), f"unresolved polymorphic helper ret type: {h.ret_type}")
+            walk(h.body_leaves)
+        for f in model.folds.values():
+            require(is_concrete_type(f.acc_type), f"unresolved polymorphic fold acc type: {f.acc_type}")
+            require(is_concrete_type(f.elem_type), f"unresolved polymorphic fold elem type: {f.elem_type}")
+            walk(f.coll)
+            walk(f.init_leaves)
+            walk(f.body_leaves)
+            walk(f.sentinel_checks)
         walk(model.init_tree)
         walk(model.step_tree)
         for _, ie in model.invariants:
             walk(ie)
         for _, oe in model.observations:
             walk(oe)
-        for h in model.helpers.values():
-            walk(h.body_leaves)
-        for f in model.folds.values():
-            walk(f.coll)
-            walk(f.init_leaves)
-            walk(f.body_leaves)
         for t in model.tests:
             for cs in t.all_cases:
                 for st in cs:
@@ -3541,6 +4123,7 @@ class Lowerer:
         invariant_name: str | None = "inv_all",
         observations: tuple[str, ...] = (),
         test_match: str = "^test_",
+        include_tests: bool = True,
     ) -> LoweredModel:
         require(self.init_def_name in self.defs, "missing init action")
         require(self.step_def_name in self.defs, "missing step action")
@@ -3557,7 +4140,10 @@ class Lowerer:
 
         invs = self._lower_invariants(invariant_name)
         obs = self._lower_observations(observations)
-        tests, retained_count = self._lower_tests(init_is_det, test_match)
+        if include_tests:
+            tests, retained_count = self._lower_tests(init_is_det, test_match)
+        else:
+            tests, retained_count = [], 0
 
         model = LoweredModel(
             module_name=self.mod["name"],
@@ -3577,6 +4163,11 @@ class Lowerer:
             semantic_classes=sorted(self.classes),
             init_is_det=init_is_det,
             retained_imported_runs_count=retained_count,
+            int_width=self._detected_int_width,
+            set_fold_order=self.set_fold_order,
+            include_tests=include_tests,
+            has_order_dependent_set_fold=self.order_dependent_fold_count > 0,
+            order_dependent_fold_count=self.order_dependent_fold_count,
         )
         self._validate_concrete_types(model)
         self._canonicalize_strings(model)
@@ -3590,6 +4181,9 @@ def lower_typed_ast(
     set_cap: int = DEFAULT_SET_CAP,
     observations: tuple[str, ...] = (),
     test_match: str = "^test_",
+    set_fold_order: str = "strict",
+    include_tests: bool = True,
+    int_width: int | None = None,
 ) -> LoweredModel:
     stage = ast_doc.get("stage")
     require(
@@ -3605,8 +4199,11 @@ def lower_typed_ast(
         max_plans=max_plans,
         set_cap=set_cap,
         type_table=specialized_doc.get("types", {}),
+        set_fold_order=set_fold_order,
+        int_width=int_width,
     ).lower(
         invariant_name=invariant_name,
         observations=observations,
         test_match=test_match,
+        include_tests=include_tests,
     )

@@ -7,14 +7,14 @@ import pathlib
 import re
 from typing import Any
 
-from . import I64_MAX, I64_MIN
+from . import I128_MAX, I128_MIN, I64_MAX, I64_MIN
 
 
 class ItfEncodingError(Exception):
-    """Raised when an ITF trace violates type, domain, or i64 range contracts."""
+    """Raised when an ITF trace violates type, domain, or integer range contracts."""
 
 
-def _decode_scalar(raw: Any, kind: str, strings: dict[str, int]) -> int:
+def _decode_scalar(raw: Any, kind: str, strings: dict[str, int], int_width: int = 64) -> int:
     if kind == "int":
         if isinstance(raw, dict) and "#bigint" in raw:
             val = int(raw["#bigint"])
@@ -22,8 +22,9 @@ def _decode_scalar(raw: Any, kind: str, strings: dict[str, int]) -> int:
             val = raw
         else:
             raise ItfEncodingError(f"expected int/#bigint in ITF, got {raw!r}")
-        if not (I64_MIN <= val <= I64_MAX):
-            raise ItfEncodingError(f"ITF int out of i64 range: {val}")
+        lo, hi = (I128_MIN, I128_MAX) if int_width == 128 else (I64_MIN, I64_MAX)
+        if not (lo <= val <= hi):
+            raise ItfEncodingError(f"ITF int out of i{int_width} range: {val}")
         return val
     if kind == "bool":
         if not isinstance(raw, bool):
@@ -63,11 +64,11 @@ def _default_tokens(schema: dict[str, Any]) -> list[int]:
     raise ItfEncodingError(f"unsupported schema kind in default tokens: {sk}")
 
 
-def encode_itf_val(raw: Any, schema: dict[str, Any], strings: dict[str, int]) -> list[int]:
-    """Recursively encode any Quint ITF value to canonical flat i64 tokens matching emit.py's reader."""
+def encode_itf_val(raw: Any, schema: dict[str, Any], strings: dict[str, int], int_width: int = 64) -> list[int]:
+    """Recursively encode any Quint ITF value to canonical flat integer tokens matching emit.py's reader."""
     sk = schema["kind"]
     if sk == "scalar":
-        return [_decode_scalar(raw, schema["scalar"], strings)]
+        return [_decode_scalar(raw, schema["scalar"], strings, int_width=int_width)]
     if sk == "rec":
         if not isinstance(raw, dict):
             raise ItfEncodingError(f"expected record in ITF, got {raw!r}")
@@ -76,7 +77,7 @@ def encode_itf_val(raw: Any, schema: dict[str, Any], strings: dict[str, int]) ->
             fname = f["name"]
             if fname not in raw:
                 raise ItfEncodingError(f"missing record field {fname!r} in ITF")
-            out.extend(encode_itf_val(raw[fname], f["type"], strings))
+            out.extend(encode_itf_val(raw[fname], f["type"], strings, int_width=int_width))
         return out
     if sk == "tup":
         if not (isinstance(raw, dict) and "#tup" in raw and isinstance(raw["#tup"], list)):
@@ -89,7 +90,7 @@ def encode_itf_val(raw: Any, schema: dict[str, Any], strings: dict[str, int]) ->
             )
         out = []
         for item_raw, item_sc in zip(items, item_schemas):
-            out.extend(encode_itf_val(item_raw, item_sc, strings))
+            out.extend(encode_itf_val(item_raw, item_sc, strings, int_width=int_width))
         return out
     if sk == "sum":
         if not (isinstance(raw, dict) and "tag" in raw and "value" in raw):
@@ -106,7 +107,7 @@ def encode_itf_val(raw: Any, schema: dict[str, Any], strings: dict[str, int]) ->
         out = [tag_idx]
         for c in cases:
             if c["tag"] == tag:
-                out.extend(encode_itf_val(raw["value"], c["type"], strings))
+                out.extend(encode_itf_val(raw["value"], c["type"], strings, int_width=int_width))
             else:
                 out.extend(_default_tokens(c["type"]))
         return out
@@ -114,7 +115,7 @@ def encode_itf_val(raw: Any, schema: dict[str, Any], strings: dict[str, int]) ->
         if not (isinstance(raw, dict) and "#set" in raw and isinstance(raw["#set"], list)):
             raise ItfEncodingError(f"expected #set in ITF, got {raw!r}")
         elem_sc = schema["elem"]
-        encoded_elems = sorted({tuple(encode_itf_val(e, elem_sc, strings)) for e in raw["#set"]})
+        encoded_elems = sorted({tuple(encode_itf_val(e, elem_sc, strings, int_width=int_width)) for e in raw["#set"]})
         out = [len(encoded_elems)]
         for elem in encoded_elems:
             out.extend(elem)
@@ -125,7 +126,7 @@ def encode_itf_val(raw: Any, schema: dict[str, Any], strings: dict[str, int]) ->
         elem_sc = schema["elem"]
         out = [len(raw)]
         for e in raw:
-            out.extend(encode_itf_val(e, elem_sc, strings))
+            out.extend(encode_itf_val(e, elem_sc, strings, int_width=int_width))
         return out
     if sk == "map":
         if not (isinstance(raw, dict) and "#map" in raw and isinstance(raw["#map"], list)):
@@ -136,8 +137,8 @@ def encode_itf_val(raw: Any, schema: dict[str, Any], strings: dict[str, int]) ->
         for pair in raw["#map"]:
             if not (isinstance(pair, list) and len(pair) == 2):
                 raise ItfEncodingError(f"invalid #map pair in ITF: {pair!r}")
-            k_enc = tuple(encode_itf_val(pair[0], key_sc, strings))
-            v_enc = encode_itf_val(pair[1], val_sc, strings)
+            k_enc = tuple(encode_itf_val(pair[0], key_sc, strings, int_width=int_width))
+            v_enc = encode_itf_val(pair[1], val_sc, strings, int_width=int_width)
             entries.append((k_enc, v_enc))
         entries.sort(key=lambda kv: kv[0])
         out = [len(entries)]
@@ -149,15 +150,16 @@ def encode_itf_val(raw: Any, schema: dict[str, Any], strings: dict[str, int]) ->
 
 
 def encode_itf_state(state_obj: dict[str, Any], meta: dict[str, Any]) -> list[int]:
-    """Encode one ITF state into canonical flat i64 tokens matching emit.py's reader."""
+    """Encode one ITF state into canonical flat integer tokens matching emit.py's reader."""
     strings: dict[str, int] = meta["strings"]
     state_vars: list[dict[str, Any]] = meta["state_vars"]
+    int_width: int = int(meta.get("int_width", 64))
     tokens: list[int] = []
     for sv in state_vars:
         vname = sv["name"]
         if vname not in state_obj:
             raise ItfEncodingError(f"missing state variable {vname!r} in ITF state")
-        tokens.extend(encode_itf_val(state_obj[vname], sv["schema"], strings))
+        tokens.extend(encode_itf_val(state_obj[vname], sv["schema"], strings, int_width=int_width))
     return tokens
 
 

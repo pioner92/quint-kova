@@ -97,6 +97,9 @@ def check_support_one(
     observations: tuple[str, ...] = (),
     test_match: str = "^test_",
     retain_imported_runs: bool = True,
+    set_fold_order: str = "strict",
+    include_tests: bool = True,
+    int_width: int | None = None,
 ) -> dict[str, Any]:
     ast_doc, tc_stats = typecheck_or_flatten_model_with_stats(
         model_path,
@@ -104,7 +107,7 @@ def check_support_one(
         main_module=main_module,
         invariant_name=invariant_name,
         observations=observations,
-        retain_imported_runs=retain_imported_runs,
+        retain_imported_runs=retain_imported_runs and include_tests,
     )
     tc_ms = tc_stats["wall_ms"]
     try:
@@ -113,6 +116,9 @@ def check_support_one(
             invariant_name=invariant_name,
             observations=observations,
             test_match=test_match,
+            set_fold_order=set_fold_order,
+            include_tests=include_tests,
+            int_width=int_width,
         )
         CodeEmitter(lowered).build_sources()
         return {
@@ -121,6 +127,11 @@ def check_support_one(
             "supported": True,
             "reason": None,
             "semantic_classes": lowered.semantic_classes,
+            "int_width": lowered.int_width,
+            "set_fold_order": lowered.set_fold_order,
+            "include_tests": lowered.include_tests,
+            "has_order_dependent_set_fold": lowered.has_order_dependent_set_fold,
+            "order_dependent_fold_count": lowered.order_dependent_fold_count,
             "scalar_slots": lowered.scalar_count,
             "set_slots": lowered.set_count,
             "list_slots": lowered.list_count,
@@ -138,6 +149,8 @@ def check_support_one(
             "main": main_module,
             "supported": False,
             "reason": str(e),
+            "set_fold_order": set_fold_order,
+            "include_tests": include_tests,
             "typecheck_ms": round(tc_ms, 2),
         }
 
@@ -218,6 +231,8 @@ def run_shadow_one(
     test_match: str = "^test_",
     oracle: str = "rust",
     retain_imported_runs: bool = False,
+    set_fold_order: str = "strict",
+    int_width: int | None = None,
 ) -> dict[str, Any]:
     """Execute opt-in shadow mode on one model with strict fail-closed semantics."""
     t_all0 = time.perf_counter_ns()
@@ -233,21 +248,51 @@ def run_shadow_one(
     closure = tc_stats["closure"]
 
     # Step 2: Pre-selection eligibility check (BEFORE selecting Kova backend).
+    # Always attempt strict mode first for full ITF trace replay parity; fall back to
+    # canonical Set.fold order ONLY when explicitly enabled (`canonical` or `auto`) and
+    # strict rejected solely due to unspecified Set.fold iteration order.
     resolved_invs: list[str] = []
+    effective_sfo = "strict"
+    skip_itf_replay = False
     try:
         pre_lowered = lower_typed_ast(
             ast_doc,
             invariant_name=invariant_name,
             observations=observations,
             test_match=test_match,
+            set_fold_order="strict",
+            include_tests=True,
+            int_width=int_width,
         )
         resolved_invs = [nm for nm, _ in pre_lowered.invariants]
         CodeEmitter(pre_lowered).build_sources()
         eligible = True
         unsupported_reason = None
     except Unsupported as e:
-        eligible = False
-        unsupported_reason = str(e)
+        strict_err = str(e)
+        if set_fold_order in ("canonical", "auto"):
+            try:
+                pre_lowered = lower_typed_ast(
+                    ast_doc,
+                    invariant_name=invariant_name,
+                    observations=observations,
+                    test_match=test_match,
+                    set_fold_order="canonical",
+                    include_tests=True,
+                    int_width=int_width,
+                )
+                resolved_invs = [nm for nm, _ in pre_lowered.invariants]
+                CodeEmitter(pre_lowered).build_sources()
+                eligible = True
+                unsupported_reason = None
+                effective_sfo = "canonical"
+                skip_itf_replay = pre_lowered.has_order_dependent_set_fold
+            except Unsupported as e2:
+                eligible = False
+                unsupported_reason = str(e2)
+        else:
+            eligible = False
+            unsupported_reason = strict_err
 
     # Step 3: Mandatory Quint oracle (runs in BOTH eligible and unsupported-fallback cases!).
     q_test_cmd = [
@@ -321,6 +366,9 @@ def run_shadow_one(
         observations=observations,
         test_match=test_match,
         retain_imported_runs=retain_imported_runs,
+        set_fold_order=effective_sfo,
+        include_tests=True,
+        int_width=int_width,
     )
 
     san_artifact: Any = None
@@ -338,6 +386,9 @@ def run_shadow_one(
             observations=observations,
             test_match=test_match,
             retain_imported_runs=retain_imported_runs,
+            set_fold_order=effective_sfo,
+            include_tests=True,
+            int_width=int_width,
         )
 
     # 4a. Run Kova named tests & compare every verdict against Quint oracle.
@@ -368,7 +419,15 @@ def run_shadow_one(
     replay_transitions_total = 0
     replay_distinct_plans_max = 0
     replay_ms_total = 0.0
-    if q_sim_res["rc"] == 0 and replay_traces > 0:
+    if skip_itf_replay:
+        itf_replay_status = "skipped_unspecified_set_fold_order"
+    elif replay_traces <= 0:
+        itf_replay_status = "skipped_disabled"
+    elif q_sim_res["rc"] != 0:
+        itf_replay_status = "skipped_oracle_failed"
+    else:
+        itf_replay_status = "verified"
+    if not skip_itf_replay and q_sim_res["rc"] == 0 and replay_traces > 0:
         tmp_itf = pathlib.Path(tempfile.mkdtemp(prefix="qk-shadow-itf-"))
         register_temp_dir(tmp_itf)
         try:
@@ -513,6 +572,9 @@ def run_shadow_one(
         "backend": "kova_shadow",
         "eligible": True,
         "semantic_classes": artifact.meta["semantic_classes"],
+        "int_width": artifact.meta.get("int_width", 64),
+        "set_fold_order": effective_sfo,
+        "itf_replay": itf_replay_status,
         "overall": "pass" if not errors else "fail",
         "errors": errors,
         "cache": {
@@ -538,7 +600,8 @@ def run_shadow_one(
             "test_ms": round(k_test_res["wall_ms"], 3),
             "named_tests": k_test_verdicts,
             "replay": {
-                "traces": replay_traces,
+                "status": itf_replay_status,
+                "traces": replay_traces if itf_replay_status == "verified" else 0,
                 "states_verified": replay_states_total,
                 "transitions_verified": replay_transitions_total,
                 "max_distinct_plans_per_trace": replay_distinct_plans_max,
@@ -569,6 +632,8 @@ def run_red_check(
     compile_profile: str = "release",
     oracle: str = "none",
     allow_terminal: bool = True,
+    set_fold_order: str = "canonical",
+    int_width: int | None = None,
 ) -> dict[str, Any]:
     """Mutate a scratch copy of `model_path` and assert Kova (and optional Quint oracle) catches violation."""
     orig_text = model_path.read_text("utf-8")
@@ -586,6 +651,9 @@ def run_red_check(
             invariant_name=invariant_name,
             main_module=main_module,
             retain_imported_runs=False,
+            set_fold_order=set_fold_order,
+            include_tests=False,
+            int_width=int_width,
         )
         k_cmd = [
             str(art.binary_path),
@@ -705,6 +773,26 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fail-on-deadlock", action="store_true")
     ap.add_argument("--mbt-trace", action="store_true")
     ap.add_argument("--retain-imported-runs", action="store_true")
+    ap.add_argument(
+        "--set-fold-order",
+        choices=["auto", "strict", "canonical"],
+        default=None,
+        help="Set.fold order handling (default: canonical for sim/red-check, strict for check-support/compile/tests/shadow)",
+    )
+    ap.add_argument(
+        "--int-width",
+        type=int,
+        choices=[64, 128],
+        default=None,
+        help="Integer bit width (default: auto 64-bit, auto-upgraded to 128-bit when literals exceed i64)",
+    )
+    ap.add_argument(
+        "--no-tests",
+        "--sim-only",
+        dest="no_tests",
+        action="store_true",
+        help="Skip lowering directed run tests (always enabled for sim/red-check)",
+    )
     ap.add_argument("--find", dest="find_str", default=None)
     ap.add_argument("--replace", dest="replace_str", default=None)
     ap.add_argument("--evidence-out", default=None)
@@ -717,7 +805,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.observation and args.observation not in obs_list and not args.observation.isdigit():
         obs_list.append(args.observation)
     observations_t = tuple(obs_list)
-    retain_runs = args.retain_imported_runs or args.command in ("tests", "shadow", "check-support")
+    if args.command in ("sim", "red-check"):
+        eff_include_tests = False
+        eff_sfo = "canonical" if args.set_fold_order in (None, "auto") else args.set_fold_order
+    elif args.command == "shadow":
+        eff_include_tests = True
+        eff_sfo = "strict" if args.set_fold_order is None else args.set_fold_order
+    elif args.command == "tests":
+        eff_include_tests = True
+        eff_sfo = "strict" if args.set_fold_order in (None, "auto") else args.set_fold_order
+    else:
+        eff_include_tests = not args.no_tests
+        eff_sfo = "strict" if args.set_fold_order in (None, "auto") else args.set_fold_order
+    retain_runs = eff_include_tests and (
+        args.retain_imported_runs or args.command in ("tests", "shadow", "check-support")
+    )
 
     try:
         budget = resolve_worker_budget(args.workers)
@@ -744,6 +846,8 @@ def main(argv: list[str] | None = None) -> int:
                 compile_profile=args.profile,
                 oracle=rc_oracle,
                 allow_terminal=not args.fail_on_deadlock,
+                set_fold_order=eff_sfo,
+                int_width=args.int_width,
             )
             text = json.dumps(res, indent=2) + "\n"
             if args.evidence_out:
@@ -764,6 +868,9 @@ def main(argv: list[str] | None = None) -> int:
                         observations_t,
                         args.test_match,
                         retain_runs,
+                        eff_sfo,
+                        eff_include_tests,
+                        args.int_width,
                     )
                     for m in models
                 ]
@@ -776,6 +883,8 @@ def main(argv: list[str] | None = None) -> int:
                 "mode": "check-support",
                 "lowering_version": LOWERING_VERSION,
                 "semantics_version": SEMANTICS_VERSION,
+                "set_fold_order": eff_sfo,
+                "include_tests": eff_include_tests,
                 "total": len(results),
                 "supported_count": len(sup),
                 "supported_models": [r["model"] for r in sup],
@@ -800,6 +909,9 @@ def main(argv: list[str] | None = None) -> int:
                     test_match=args.test_match,
                     retain_imported_runs=retain_runs,
                     run_kova_tests=(args.command == "tests" and args.verify_sanitizer),
+                    set_fold_order=eff_sfo,
+                    include_tests=eff_include_tests,
+                    int_width=args.int_width,
                 )
                 if args.command == "compile":
                     print(
@@ -871,6 +983,8 @@ def main(argv: list[str] | None = None) -> int:
                         args.test_match,
                         args.oracle,
                         retain_runs,
+                        eff_sfo,
+                        args.int_width,
                     )
                     for m in models
                 ]

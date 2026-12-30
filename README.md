@@ -63,8 +63,8 @@ For direct use, `quint-kova compile "$model"` prints JSON containing the path to
 
 Use it for bounded simulation, finding observation witnesses, running named scenarios and replaying concrete traces. It does **not** prove that an invariant holds for every possible execution, and it does not replace a symbolic checker such as Apalache.
 
-- **Data:** Records, tuples, variants, finite sets, lists and maps are supported. Native integers are checked signed 64-bit values and collections have explicit bounds.
-- **Language:** Recursive definitions, temporal properties and order-dependent set folds are outside the native subset.
+- **Data:** Records, tuples, variants, finite sets, lists and maps are supported. Native integers use checked signed 64-bit values by default, automatically upgrading to checked signed 128-bit values (`Qint128`) when literals exceed `i64` (or via `--int-width=128`), and collections have explicit bounds.
+- **Language:** Recursive definitions and temporal properties are outside the native subset. Order-dependent `Set.fold` is rejected in `--set-fold-order=strict` mode (for exact ITF trace replay parity) and lowered over canonically sorted sets in `--set-fold-order=canonical` mode (default for `sim`).
 - **Replay vs. sampling:** A concrete Quint trace can be checked step by step. A shared random seed alone does not guarantee identical paths across backends: set iteration order can differ.
 
 See the [supported constructs and bounds](docs/supported-subset.md) and [scheduler and cache semantics](docs/semantics-and-caching.md).

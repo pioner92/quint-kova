@@ -125,6 +125,12 @@ def _i64_lit(v: int) -> str:
     return f"i64({v})"
 
 
+def _q128_lit(v: int) -> str:
+    lo = v & ((1 << 64) - 1)
+    hi = (v - lo) >> 64
+    return f"Qint128 {{ hi: {_i64_lit(hi)}, lo: {lo} }}"
+
+
 def _escape_kova_str(s: str) -> str:
     return s.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
 
@@ -150,8 +156,10 @@ class CodeEmitter:
             inner_set_cap=inner_set_cap,
             inner_list_cap=inner_list_cap,
             max_container_bytes=max_container_bytes,
+            int_width=model.int_width,
         )
         self.m = model
+        self.is_i128 = model.int_width == 128
         self.max_deadlock_retries = max_deadlock_retries
         self.tmp_n = 0
         self.emit_visits = 0
@@ -516,18 +524,39 @@ class CodeEmitter:
             return "quint-kova: list capacity exceeded"
         return "quint-kova: map capacity exceeded"
 
+    def _is_q128(self, t: ExprT | ValT | None) -> bool:
+        return self.is_i128 and isinstance(t, ScalarT) and t.kind == "int"
+
+    def _int_kty(self) -> str:
+        return "Qint128" if self.is_i128 else "i64"
+
+    def _int_lit(self, v: int) -> str:
+        return _q128_lit(v) if self.is_i128 else _i64_lit(v)
+
+    def _from_i64_to_int(self, code: str) -> str:
+        if self.is_i128:
+            self.helpers.add("q128_from_i64")
+            return f"q128_from_i64({code})"
+        return code
+
+    def _int_to_i64_checked(self, code: str) -> str:
+        if self.is_i128:
+            self.helpers.add("q128_to_i64_checked")
+            return f"({code}).to_i64_checked()"
+        return code
+
     def _zero_leaf(self, ty: LeafT) -> str:
         if isinstance(ty, ScalarT):
-            return "i64(0)"
+            return _q128_lit(0) if self._is_q128(ty) else "i64(0)"
         info = self.reg.register_container(ty)
         self.helpers.add(f"{info.cid}_empty")
         return f"empty_{info.cid}()"
 
     def _zero_val_type(self, ty: ValT) -> tuple[str, str]:
-        """Return (kova_type, zero_expr) for a ValT (single leaf, Comp, or empty unit i64)."""
+        """Return (kova_type, zero_expr) for a ValT (single leaf, Comp, or empty unit)."""
         leaves = val_leaves(ty)
         if len(leaves) == 0:
-            return "i64", "i64(0)"
+            return self._int_kty(), self._int_lit(0)
         if len(leaves) == 1:
             return self.reg.kova_type(leaves[0]), self._zero_leaf(leaves[0])
         cinfo = self.reg.register_compound(ty)
@@ -537,7 +566,7 @@ class CodeEmitter:
     def _val_kova_type(self, ty: ValT) -> str:
         leaves = val_leaves(ty)
         if len(leaves) == 0:
-            return "i64"
+            return self._int_kty()
         if len(leaves) == 1:
             return self.reg.kova_type(leaves[0])
         return self.reg.register_compound(ty).kova_type
@@ -607,7 +636,7 @@ class CodeEmitter:
         if len(leaves) == 0:
             if len(leaf_exprs) == 1:
                 return self._emit_expr(leaf_exprs[0], buf, indent, state_var)
-            return "i64(0)"
+            return self._int_lit(0)
         if len(leaves) == 1:
             return self._emit_expr(leaf_exprs[0], buf, indent, state_var)
         # Zero-copy pass-through when all leaves come verbatim in order from an existing compound var.
@@ -640,13 +669,21 @@ class CodeEmitter:
 
     def _emit_touch(self, val_code: str, ty: ExprT, buf: list[str], indent: int) -> None:
         if isinstance(ty, ScalarT):
-            self.helpers.add("touch_i64")
-            self._line(buf, indent, f"touch_i64({val_code})")
+            if self._is_q128(ty):
+                self.helpers.add("q128_touch")
+                self._line(buf, indent, f"({val_code}).touch()")
+            else:
+                self.helpers.add("touch_i64")
+                self._line(buf, indent, f"touch_i64({val_code})")
         elif isinstance(ty, CompoundRefT):
             leaves = val_leaves(ty.schema)
             if len(leaves) == 0:
-                self.helpers.add("touch_i64")
-                self._line(buf, indent, f"touch_i64({val_code})")
+                if self.is_i128:
+                    self.helpers.add("q128_touch")
+                    self._line(buf, indent, f"({val_code}).touch()")
+                else:
+                    self.helpers.add("touch_i64")
+                    self._line(buf, indent, f"touch_i64({val_code})")
             elif len(leaves) == 1:
                 self._emit_touch(val_code, leaves[0], buf, indent)
             else:
@@ -832,7 +869,7 @@ class CodeEmitter:
         if op == "pick_index":
             return ("pick_index", int(a[0])), ()
         if op == "const":
-            return ("const", int(a[0])), ()
+            return ("const", e.ty, int(a[0])), ()
         if op in ("set_empty", "list_empty", "map_empty"):
             return ("empty", op, e.ty), ()
         if op == "local_leaf":
@@ -927,7 +964,7 @@ class CodeEmitter:
         if kind == "pick_index":
             return self.picks[target[1]]
         if kind == "const":
-            return _i64_lit(target[1])
+            return _q128_lit(target[2]) if self._is_q128(target[1]) else _i64_lit(target[2])
         if kind == "empty":
             info = self.reg.register_container(target[2])
             if self._cur_arena_active and info.top_bytes >= OUT_PARAM_BYTES:
@@ -1338,7 +1375,7 @@ class CodeEmitter:
 
         # Direct zero-cost references (never bind redundant local aliases)
         if op == "const":
-            return _i64_lit(int(a[0]))
+            return _q128_lit(int(a[0])) if self._is_q128(ty) else _i64_lit(int(a[0]))
         if op == "slot":
             slot: SlotSpec = a[0]
             return f"{state_var}.s{slot.index}"
@@ -1551,9 +1588,9 @@ class CodeEmitter:
                 self._line(buf, indent, f"{v}->helper_{hid}({', '.join(all_args)})")
                 self.immut_vars.add(v)
                 return v
-            first_is_struct = bool(used_order) and not isinstance(
-                val_leaves(hdef.param_types[used_order[0][0]])[used_order[0][1]], ScalarT
-            )
+            first_is_struct = bool(used_order) and self.reg.kova_type(
+                val_leaves(hdef.param_types[used_order[0][0]])[used_order[0][1]]
+            ) != "i64"
             if hdef.uses_state:
                 call_expr = f"{state_var}.helper_{hid}({', '.join(arg_codes + ar_tail)})"
             elif first_is_struct:
@@ -1773,44 +1810,83 @@ class CodeEmitter:
 
         if op == "iuminus":
             x = self._emit_expr(a[0], buf, indent, state_var)
+            if self.is_i128:
+                self.helpers.add("q128_neg")
+                return f"({x}).neg()"
             return f"(i64(0) - {x})"
 
         if op == "idiv":
-            self.helpers.add("checked_idiv")
             lhs = self._emit_expr(a[0], buf, indent, state_var)
             rhs = self._emit_expr(a[1], buf, indent, state_var)
             v = self._tmp("dv")
-            self._line(buf, indent, f"let {v}: i64 = checked_idiv({lhs}, {rhs})")
+            if self.is_i128:
+                self.helpers.add("q128_div")
+                self._line(buf, indent, f"let {v}: Qint128 = ({lhs}).div({rhs})")
+            else:
+                self.helpers.add("checked_idiv")
+                self._line(buf, indent, f"let {v}: i64 = checked_idiv({lhs}, {rhs})")
             return v
 
         if op == "imod":
-            self.helpers.add("checked_imod")
             lhs = self._emit_expr(a[0], buf, indent, state_var)
             rhs = self._emit_expr(a[1], buf, indent, state_var)
             v = self._tmp("md")
-            self._line(buf, indent, f"let {v}: i64 = checked_imod({lhs}, {rhs})")
+            if self.is_i128:
+                self.helpers.add("q128_rem")
+                self._line(buf, indent, f"let {v}: Qint128 = ({lhs}).rem({rhs})")
+            else:
+                self.helpers.add("checked_imod")
+                self._line(buf, indent, f"let {v}: i64 = checked_imod({lhs}, {rhs})")
             return v
 
         if op == "ipow":
-            self.helpers.add("checked_ipow")
             lhs = self._emit_expr(a[0], buf, indent, state_var)
             rhs = self._emit_expr(a[1], buf, indent, state_var)
             v = self._tmp("pw")
-            self._line(buf, indent, f"let {v}: i64 = checked_ipow({lhs}, {rhs})")
+            if self.is_i128:
+                self.helpers.add("q128_pow")
+                self._line(buf, indent, f"let {v}: Qint128 = ({lhs}).pow({rhs})")
+            else:
+                self.helpers.add("checked_ipow")
+                self._line(buf, indent, f"let {v}: i64 = checked_ipow({lhs}, {rhs})")
             return v
 
         if op in ("max", "min"):
             lhs = self._emit_expr(a[0], buf, indent, state_var)
             rhs = self._emit_expr(a[1], buf, indent, state_var)
             v = self._tmp("mm")
-            self._line(buf, indent, f"var {v}: i64 = {lhs}")
-            cmp_op = ">" if op == "max" else "<"
-            self._line(buf, indent, f"if {rhs} {cmp_op} {v} {{ {v} = {rhs} }}")
+            if self.is_i128:
+                self.helpers.add("q128_cmp")
+                self._line(buf, indent, f"var {v}: Qint128 = {lhs}")
+                rv = self._tmp("mmr")
+                self._line(buf, indent, f"let {rv}: Qint128 = {rhs}")
+                cmp_op = ">" if op == "max" else "<"
+                self._line(buf, indent, f"if {rv}.cmp({v}) {cmp_op} 0 {{ {v} = {rv} }}")
+            else:
+                self._line(buf, indent, f"var {v}: i64 = {lhs}")
+                cmp_op = ">" if op == "max" else "<"
+                self._line(buf, indent, f"if {rhs} {cmp_op} {v} {{ {v} = {rhs} }}")
             return v
 
         if op in ("iadd", "isub", "imul", "eq", "igt", "igte", "ilt", "ilte"):
             lhs = self._emit_expr(a[0], buf, indent, state_var)
             rhs = self._emit_expr(a[1], buf, indent, state_var)
+            if self._is_q128(a[0].ty):
+                if op == "iadd":
+                    self.helpers.add("q128_add")
+                    return f"({lhs}).add({rhs})"
+                if op == "isub":
+                    self.helpers.add("q128_sub")
+                    return f"({lhs}).sub({rhs})"
+                if op == "imul":
+                    self.helpers.add("q128_mul")
+                    return f"({lhs}).mul({rhs})"
+                self.helpers.add("bit")
+                if op == "eq":
+                    return f"bit(({lhs}) == ({rhs}))"
+                self.helpers.add("q128_cmp")
+                cmp_s = {"igt": ">", "igte": ">=", "ilt": "<", "ilte": "<="}[op]
+                return f"bit(({lhs}).cmp({rhs}) {cmp_s} 0)"
             sym = {
                 "iadd": "+",
                 "isub": "-",
@@ -1852,18 +1928,33 @@ class CodeEmitter:
             v = self._tmp("sr")
             lo_v = self._tmp("lo")
             hi_v = self._tmp("hi")
-            cur_v = self._tmp("cur")
-            self._line(buf, indent, f"let {lo_v}: i64 = {lo}")
-            self._line(buf, indent, f"let {hi_v}: i64 = {hi}")
-            self._line(buf, indent, f"var {v}: {info.kova_type} = empty_{info.cid}()")
-            self._line(buf, indent, f"if {lo_v} <= {hi_v} {{")
-            self._line(buf, indent + 1, f"var {cur_v}: i64 = {lo_v}")
-            self._line(buf, indent + 1, "for {")
-            self._line(buf, indent + 2, f"{v}->insert_mut({info.row_type} {{ c0: {cur_v} }})")
-            self._line(buf, indent + 2, f"if {cur_v} == {hi_v} {{ break }}")
-            self._line(buf, indent + 2, f"{cur_v} = {cur_v} + 1")
-            self._line(buf, indent + 1, "}")
-            self._line(buf, indent, "}")
+            if self.is_i128:
+                self.helpers.add("q128_range_len")
+                self.helpers.add("q128_add")
+                self.helpers.add("q128_from_i64")
+                rc_v = self._tmp("rc")
+                ri_v = self._tmp("ri")
+                self._line(buf, indent, f"let {lo_v}: Qint128 = {lo}")
+                self._line(buf, indent, f"let {hi_v}: Qint128 = {hi}")
+                self._line(buf, indent, f"var {v}: {info.kova_type} = empty_{info.cid}()")
+                self._line(buf, indent, f"let {rc_v}: i64 = {lo_v}.range_len_or_ovf({hi_v}, {info.top_cap}, true)")
+                self._line(buf, indent, f'if {rc_v} < 0 {{ panic("{self._cap_msg(info)}") }}')
+                self._line(buf, indent, f"for {ri_v} in 0..<usize({rc_v}) {{")
+                self._line(buf, indent + 1, f"{v}->insert_mut({info.row_type} {{ c0: {lo_v}.add(q128_from_i64(i64({ri_v}))) }})")
+                self._line(buf, indent, "}")
+            else:
+                cur_v = self._tmp("cur")
+                self._line(buf, indent, f"let {lo_v}: i64 = {lo}")
+                self._line(buf, indent, f"let {hi_v}: i64 = {hi}")
+                self._line(buf, indent, f"var {v}: {info.kova_type} = empty_{info.cid}()")
+                self._line(buf, indent, f"if {lo_v} <= {hi_v} {{")
+                self._line(buf, indent + 1, f"var {cur_v}: i64 = {lo_v}")
+                self._line(buf, indent + 1, "for {")
+                self._line(buf, indent + 2, f"{v}->insert_mut({info.row_type} {{ c0: {cur_v} }})")
+                self._line(buf, indent + 2, f"if {cur_v} == {hi_v} {{ break }}")
+                self._line(buf, indent + 2, f"{cur_v} = {cur_v} + 1")
+                self._line(buf, indent + 1, "}")
+                self._line(buf, indent, "}")
             self.immut_vars.add(v)
             return v
 
@@ -1965,10 +2056,10 @@ class CodeEmitter:
                     self._emit_effect_only(v_leaves[0], buf, indent, state_var)
                     return "i64(0)"
                 vv = self._emit_expr(v_leaves[0], buf, indent, state_var)
-                v_ref = self._bind_stable(vv, "i64", "cv", buf, indent, state_var)
+                v_ref = self._bind_stable(vv, self.reg.kova_type(info.leaves[0]), "cv", buf, indent, state_var)
                 el_codes = [self._emit_expr(el[0], buf, indent, state_var) for el in s_e.args]
                 self.helpers.add("bit")
-                cond = " || ".join(f"{v_ref} == {ec}" for ec in el_codes)
+                cond = " || ".join(f"({v_ref}) == ({ec})" for ec in el_codes)
                 return f"bit({cond})"
             sv, is_sm = self._emit_expr_maybe_small(s_e, buf, indent, state_var)
             self.helpers.add(f"{info.cid}_small_contains" if is_sm else f"{info.cid}_contains")
@@ -2070,7 +2161,7 @@ class CodeEmitter:
             if isinstance(a[0].ty, SetT):
                 cvals = self._const_scalar_set_vals(a[0], self.reg.register_container(a[0].ty))
                 if cvals is not None:
-                    return _i64_lit(len(cvals))
+                    return self._int_lit(len(cvals))
             if a[0].op == "map_keys" and not self._is_cached(a[0]):
                 m_e = a[0].args[0]
                 assert isinstance(m_e.ty, MapT) and isinstance(a[0].ty, SetT)
@@ -2081,10 +2172,10 @@ class CodeEmitter:
                 if src_cap > sinfo.top_cap:
                     m_ref = self._bind_stable(mv, minfo.small_type if is_sm else minfo.kova_type, "msz", buf, indent, state_var)
                     self._line(buf, indent, f'if {m_ref}.len > {sinfo.top_cap} {{ panic("{self._cap_msg(sinfo)}") }}')
-                    return f"i64(({m_ref}).len)"
-                return f"i64(({mv}).len)"
+                    return self._from_i64_to_int(f"i64(({m_ref}).len)")
+                return self._from_i64_to_int(f"i64(({mv}).len)")
             sv, _ = self._emit_expr_maybe_small(a[0], buf, indent, state_var)
-            return f"i64(({sv}).len)"
+            return self._from_i64_to_int(f"i64(({sv}).len)")
 
         if op == "set_at":
             s_e, idx_e = a
@@ -2096,10 +2187,12 @@ class CodeEmitter:
                 iv_t = self._tmp("sai")
                 arr_v = self._tmp("saa")
                 v = self._tmp("sa")
+                et_k = self.reg.kova_type(ty)
+                lit_fn = _q128_lit if self._is_q128(ty) else _i64_lit
                 self._line(buf, indent, f"let {iv_t}: i64 = {iv}")
                 self._line(buf, indent, f'if {iv_t} < 0 || usize({iv_t}) >= {len(cvals)} {{ panic("quint-kova: set index out of bounds") }}')
-                self._line(buf, indent, f"let {arr_v}: [{len(cvals)}]i64 = [{', '.join(_i64_lit(c) for c in cvals)}]")
-                self._line(buf, indent, f"let {v}: i64 = {arr_v}[usize({iv_t})]")
+                self._line(buf, indent, f"let {arr_v}: [{len(cvals)}]{et_k} = [{', '.join(lit_fn(c) for c in cvals)}]")
+                self._line(buf, indent, f"let {v}: {et_k} = {arr_v}[usize({iv_t})]")
                 self.immut_vars.add(v)
                 return v
             sv, is_sm = self._emit_expr_maybe_small(s_e, buf, indent, state_var)
@@ -2137,7 +2230,7 @@ class CodeEmitter:
                 self.immut_vars.add(v)
                 return v
             if not info.leaves:
-                return "i64(0)"
+                return self._int_lit(0)
             assert isinstance(ty, (ScalarT, SetT, ListT, MapT))
             v = self._tmp("sgv")
             self._line(buf, indent, f"let {v} = {self._from_embedded(f'{src_v}.items[0].c0', ty)}")
@@ -2284,18 +2377,33 @@ class CodeEmitter:
             v = self._tmp("lr")
             lo_v = self._tmp("lro")
             hi_v = self._tmp("lhi")
-            cur_v = self._tmp("lcur")
-            self._line(buf, indent, f"let {lo_v}: i64 = {lo}")
-            self._line(buf, indent, f"let {hi_v}: i64 = {hi}")
-            self._line(buf, indent, f"var {v}: {info.kova_type} = empty_{info.cid}()")
-            self._line(buf, indent, f"if {lo_v} < {hi_v} {{")
-            self._line(buf, indent + 1, f"var {cur_v}: i64 = {lo_v}")
-            self._line(buf, indent + 1, "for {")
-            self._line(buf, indent + 2, f"{v}->append_mut({info.row_type} {{ c0: {cur_v} }})")
-            self._line(buf, indent + 2, f"{cur_v} = {cur_v} + 1")
-            self._line(buf, indent + 2, f"if {cur_v} == {hi_v} {{ break }}")
-            self._line(buf, indent + 1, "}")
-            self._line(buf, indent, "}")
+            if self.is_i128:
+                self.helpers.add("q128_range_len")
+                self.helpers.add("q128_add")
+                self.helpers.add("q128_from_i64")
+                rc_v = self._tmp("lrc")
+                ri_v = self._tmp("lri")
+                self._line(buf, indent, f"let {lo_v}: Qint128 = {lo}")
+                self._line(buf, indent, f"let {hi_v}: Qint128 = {hi}")
+                self._line(buf, indent, f"var {v}: {info.kova_type} = empty_{info.cid}()")
+                self._line(buf, indent, f"let {rc_v}: i64 = {lo_v}.range_len_or_ovf({hi_v}, {info.top_cap}, false)")
+                self._line(buf, indent, f'if {rc_v} < 0 {{ panic("{self._cap_msg(info)}") }}')
+                self._line(buf, indent, f"for {ri_v} in 0..<usize({rc_v}) {{")
+                self._line(buf, indent + 1, f"{v}->append_mut({info.row_type} {{ c0: {lo_v}.add(q128_from_i64(i64({ri_v}))) }})")
+                self._line(buf, indent, "}")
+            else:
+                cur_v = self._tmp("lcur")
+                self._line(buf, indent, f"let {lo_v}: i64 = {lo}")
+                self._line(buf, indent, f"let {hi_v}: i64 = {hi}")
+                self._line(buf, indent, f"var {v}: {info.kova_type} = empty_{info.cid}()")
+                self._line(buf, indent, f"if {lo_v} < {hi_v} {{")
+                self._line(buf, indent + 1, f"var {cur_v}: i64 = {lo_v}")
+                self._line(buf, indent + 1, "for {")
+                self._line(buf, indent + 2, f"{v}->append_mut({info.row_type} {{ c0: {cur_v} }})")
+                self._line(buf, indent + 2, f"{cur_v} = {cur_v} + 1")
+                self._line(buf, indent + 2, f"if {cur_v} == {hi_v} {{ break }}")
+                self._line(buf, indent + 1, "}")
+                self._line(buf, indent, "}")
             self.immut_vars.add(v)
             return v
 
@@ -2324,7 +2432,7 @@ class CodeEmitter:
 
         if op == "list_length":
             xsv, _ = self._emit_expr_maybe_small(a[0], buf, indent, state_var)
-            return f"i64(({xsv}).len)"
+            return self._from_i64_to_int(f"i64(({xsv}).len)")
 
         if op == "list_eq":
             assert isinstance(a[0].ty, ListT)
@@ -2364,7 +2472,8 @@ class CodeEmitter:
             out_v = self._tmp("iout")
             ii = self._tmp("ii")
             self._line(buf, indent, f"var {out_v}: {sinfo.kova_type} = empty_{sinfo.cid}()")
-            self._line(buf, indent, f"for {ii} in 0..<{src_v}.len {{ {out_v}.items[{ii}] = {sinfo.row_type} {{ c0: i64({ii}) }} }}")
+            idx_val_expr = self._from_i64_to_int(f"i64({ii})")
+            self._line(buf, indent, f"for {ii} in 0..<{src_v}.len {{ {out_v}.items[{ii}] = {sinfo.row_type} {{ c0: {idx_val_expr} }} }}")
             self._line(buf, indent, f"{out_v}.len = {src_v}.len")
             self.immut_vars.add(out_v)
             return out_v
@@ -2374,7 +2483,7 @@ class CodeEmitter:
             assert isinstance(xs_e.ty, ListT)
             info = self.reg.register_container(xs_e.ty)
             xsv, is_sm = self._emit_expr_maybe_small(xs_e, buf, indent, state_var)
-            iv = self._emit_expr(idx_e, buf, indent, state_var)
+            iv = self._int_to_i64_checked(self._emit_expr(idx_e, buf, indent, state_var))
             if isinstance(ty, CompoundRefT) and info.row_bytes >= 32 and self._is_stable_ref(xsv, state_var):
                 iv_t = self._tmp("lni")
                 idx_u = self._tmp("lnu")
@@ -2391,7 +2500,7 @@ class CodeEmitter:
             if not info.leaves:
                 self._line(buf, indent, f"let {v}: {info.row_type} = ({xsv}).at({iv})")
                 self.immut_vars.add(v)
-                return f"{v}.unit"
+                return self._from_i64_to_int(f"{v}.unit")
             assert isinstance(ty, (ScalarT, SetT, ListT, MapT))
             self._line(buf, indent, f"let {v} = {self._from_embedded(f'({xsv}).at({iv}).c0', ty)}")
             self.immut_vars.add(v)
@@ -2414,7 +2523,7 @@ class CodeEmitter:
             if not info.leaves:
                 self._line(buf, indent, f"let {v}: {info.row_type} = ({xsv}).head()")
                 self.immut_vars.add(v)
-                return f"{v}.unit"
+                return self._from_i64_to_int(f"{v}.unit")
             assert isinstance(ty, (ScalarT, SetT, ListT, MapT))
             self._line(buf, indent, f"let {v} = {self._from_embedded(f'({xsv}).head().c0', ty)}")
             self.immut_vars.add(v)
@@ -2435,8 +2544,8 @@ class CodeEmitter:
             info = self.reg.register_container(a[0].ty)
             self.helpers.add(f"{info.cid}_slice")
             xsv = self._emit_expr(a[0], buf, indent, state_var)
-            lo = self._emit_expr(a[1], buf, indent, state_var)
-            hi = self._emit_expr(a[2], buf, indent, state_var)
+            lo = self._int_to_i64_checked(self._emit_expr(a[1], buf, indent, state_var))
+            hi = self._int_to_i64_checked(self._emit_expr(a[2], buf, indent, state_var))
             v = self._tmp("lsl")
             self._line(buf, indent, f"let {v} = ({xsv}).slice({lo}, {hi})")
             self.immut_vars.add(v)
@@ -2448,7 +2557,7 @@ class CodeEmitter:
             info = self.reg.register_container(ty)
             self.helpers.add(f"{info.cid}_replace_at")
             xsv = self._emit_expr(xs_e, buf, indent, state_var)
-            iv = self._emit_expr(idx_e, buf, indent, state_var)
+            iv = self._int_to_i64_checked(self._emit_expr(idx_e, buf, indent, state_var))
             r = self._pack_container_row(info, elem_leaves, buf, indent, state_var)
             v = self._tmp("lrp")
             self._line(buf, indent, f"let {v} = ({xsv}).replace_at({iv}, {r})")
@@ -2569,7 +2678,8 @@ class CodeEmitter:
             kinfo = self.reg.by_cid[minfo.key_set_cid]
             # Fast path: constant scalar-key / scalar-value map_lit lookup (zero Map bzero/inserts!).
             if (
-                m_e.op == "map_lit"
+                not self.is_i128
+                and m_e.op == "map_lit"
                 and not self._is_cached(m_e)
                 and minfo.key_leaf_count == 1
                 and all(isinstance(lf, ScalarT) for lf in minfo.leaves)
@@ -2610,11 +2720,11 @@ class CodeEmitter:
                     self.helpers.add(f"{minfo.cid}_small_find_key_idx" if is_sm else f"{minfo.cid}_find_key_idx")
                     self.helpers.add("touch_i64")
                     self._line(buf, indent, f"touch_i64(i64(({mv}).find_key_idx({krow})))")
-                    return "i64(0)"
+                    return self._int_lit(0)
                 self.helpers.add(f"{minfo.cid}_small_lookup" if is_sm else f"{minfo.cid}_lookup")
                 self.helpers.add(f"{minfo.cid}_row_touch")
                 self._line(buf, indent, f"({mv}).lookup({krow}).touch_row()")
-                return "i64(0)"
+                return self._int_lit(0)
             if minfo.row_bytes >= 32 and self._is_stable_ref(mv, state_var):
                 self.helpers.add(f"{minfo.cid}_small_find_key_idx" if is_sm else f"{minfo.cid}_find_key_idx")
                 idx_u = self._tmp("mli")
@@ -2882,7 +2992,9 @@ class CodeEmitter:
             row_v = ""
             if uses_row:
                 arr_v = self._tmp("ca")
-                self._line(buf, indent, f"let {arr_v}: [{len(cvals)}]i64 = [{', '.join(_i64_lit(c) for c in cvals)}]")
+                et_k = self.reg.kova_type(sinfo.leaves[0])
+                lit_fn = _q128_lit if self._is_q128(sinfo.leaves[0]) else _i64_lit
+                self._line(buf, indent, f"let {arr_v}: [{len(cvals)}]{et_k} = [{', '.join(lit_fn(c) for c in cvals)}]")
                 self._line(buf, indent, f"for {idx_v} in 0..<usize({len(cvals)}) {{")
                 row_v = self._tmp("crow")
                 self._line(buf, indent + 1, f"let {row_v}: {sinfo.row_type} = {sinfo.row_type} {{ c0: {arr_v}[{idx_v}] }}")
@@ -2905,7 +3017,8 @@ class CodeEmitter:
             row_v = ""
             if uses_row:
                 row_v = self._tmp("irow")
-                self._line(buf, indent + 1, f"let {row_v}: {sinfo.row_type} = {sinfo.row_type} {{ c0: i64({idx_v}) }}")
+                c0_expr = self._from_i64_to_int(f"i64({idx_v})")
+                self._line(buf, indent + 1, f"let {row_v}: {sinfo.row_type} = {sinfo.row_type} {{ c0: {c0_expr} }}")
                 self.immut_vars.add(row_v)
                 self.rows[("row", tok)] = (row_v, s_e.ty.elem, True)
             return indent + 1, 1, row_v
@@ -2935,6 +3048,24 @@ class CodeEmitter:
             hi = self._emit_expr(s_e.args[1], buf, indent, state_var)
             lo_v = self._tmp("rlo")
             hi_v = self._tmp("rhi")
+            if self.is_i128:
+                self.helpers.add("q128_range_len")
+                rc_v = self._tmp("rc")
+                self._line(buf, indent, f"let {lo_v}: Qint128 = {lo}")
+                self._line(buf, indent, f"let {hi_v}: Qint128 = {hi}")
+                self._line(buf, indent, f"let {rc_v}: i64 = {lo_v}.range_len_or_ovf({hi_v}, {sinfo.top_cap}, true)")
+                self._line(buf, indent, f'if {rc_v} < 0 {{ panic("{self._cap_msg(sinfo)}") }}')
+                idx_v = self._tmp("ri") if uses_row else "_"
+                self._line(buf, indent, f"for {idx_v} in 0..<usize({rc_v}) {{")
+                row_v = ""
+                if uses_row:
+                    self.helpers.add("q128_add")
+                    self.helpers.add("q128_from_i64")
+                    row_v = self._tmp("rrow")
+                    self._line(buf, indent + 1, f"let {row_v}: {sinfo.row_type} = {sinfo.row_type} {{ c0: {lo_v}.add(q128_from_i64(i64({idx_v}))) }}")
+                    self.immut_vars.add(row_v)
+                    self.rows[("row", tok)] = (row_v, s_e.ty.elem, True)
+                return indent + 1, 1, row_v
             rcnt_v = self._tmp("rcnt")
             self._line(buf, indent, f"let {lo_v}: i64 = {lo}")
             self._line(buf, indent, f"let {hi_v}: i64 = {hi}")
@@ -3300,18 +3431,33 @@ class CodeEmitter:
             hi = self._emit_expr(a[1], buf, indent, state_var)
             lo_v = self._tmp("lo")
             hi_v = self._tmp("hi")
-            cur_v = self._tmp("cur")
-            self._line(buf, indent, f"let {lo_v}: i64 = {lo}")
-            self._line(buf, indent, f"let {hi_v}: i64 = {hi}")
-            self._line(buf, indent, f"{dst}.len = 0")
-            self._line(buf, indent, f"if {lo_v} <= {hi_v} {{")
-            self._line(buf, indent + 1, f"var {cur_v}: i64 = {lo_v}")
-            self._line(buf, indent + 1, "for {")
-            self._line(buf, indent + 2, f"{dst}->insert_mut({cinfo.row_type} {{ c0: {cur_v} }})")
-            self._line(buf, indent + 2, f"if {cur_v} == {hi_v} {{ break }}")
-            self._line(buf, indent + 2, f"{cur_v} = {cur_v} + 1")
-            self._line(buf, indent + 1, "}")
-            self._line(buf, indent, "}")
+            if self.is_i128:
+                self.helpers.add("q128_range_len")
+                self.helpers.add("q128_add")
+                self.helpers.add("q128_from_i64")
+                rc_v = self._tmp("rc")
+                ri_v = self._tmp("ri")
+                self._line(buf, indent, f"let {lo_v}: Qint128 = {lo}")
+                self._line(buf, indent, f"let {hi_v}: Qint128 = {hi}")
+                self._line(buf, indent, f"{dst}.len = 0")
+                self._line(buf, indent, f"let {rc_v}: i64 = {lo_v}.range_len_or_ovf({hi_v}, {cinfo.top_cap}, true)")
+                self._line(buf, indent, f'if {rc_v} < 0 {{ panic("{self._cap_msg(cinfo)}") }}')
+                self._line(buf, indent, f"for {ri_v} in 0..<usize({rc_v}) {{")
+                self._line(buf, indent + 1, f"{dst}->insert_mut({cinfo.row_type} {{ c0: {lo_v}.add(q128_from_i64(i64({ri_v}))) }})")
+                self._line(buf, indent, "}")
+            else:
+                cur_v = self._tmp("cur")
+                self._line(buf, indent, f"let {lo_v}: i64 = {lo}")
+                self._line(buf, indent, f"let {hi_v}: i64 = {hi}")
+                self._line(buf, indent, f"{dst}.len = 0")
+                self._line(buf, indent, f"if {lo_v} <= {hi_v} {{")
+                self._line(buf, indent + 1, f"var {cur_v}: i64 = {lo_v}")
+                self._line(buf, indent + 1, "for {")
+                self._line(buf, indent + 2, f"{dst}->insert_mut({cinfo.row_type} {{ c0: {cur_v} }})")
+                self._line(buf, indent + 2, f"if {cur_v} == {hi_v} {{ break }}")
+                self._line(buf, indent + 2, f"{cur_v} = {cur_v} + 1")
+                self._line(buf, indent + 1, "}")
+                self._line(buf, indent, "}")
             return
 
         if op == "set_union":
@@ -3459,18 +3605,33 @@ class CodeEmitter:
             hi = self._emit_expr(a[1], buf, indent, state_var)
             lo_v = self._tmp("lro")
             hi_v = self._tmp("lhi")
-            cur_v = self._tmp("lcur")
-            self._line(buf, indent, f"let {lo_v}: i64 = {lo}")
-            self._line(buf, indent, f"let {hi_v}: i64 = {hi}")
-            self._line(buf, indent, f"{dst}.len = 0")
-            self._line(buf, indent, f"if {lo_v} < {hi_v} {{")
-            self._line(buf, indent + 1, f"var {cur_v}: i64 = {lo_v}")
-            self._line(buf, indent + 1, "for {")
-            self._line(buf, indent + 2, f"{dst}->append_mut({cinfo.row_type} {{ c0: {cur_v} }})")
-            self._line(buf, indent + 2, f"{cur_v} = {cur_v} + 1")
-            self._line(buf, indent + 2, f"if {cur_v} == {hi_v} {{ break }}")
-            self._line(buf, indent + 1, "}")
-            self._line(buf, indent, "}")
+            if self.is_i128:
+                self.helpers.add("q128_range_len")
+                self.helpers.add("q128_add")
+                self.helpers.add("q128_from_i64")
+                rc_v = self._tmp("lrc")
+                ri_v = self._tmp("lri")
+                self._line(buf, indent, f"let {lo_v}: Qint128 = {lo}")
+                self._line(buf, indent, f"let {hi_v}: Qint128 = {hi}")
+                self._line(buf, indent, f"{dst}.len = 0")
+                self._line(buf, indent, f"let {rc_v}: i64 = {lo_v}.range_len_or_ovf({hi_v}, {cinfo.top_cap}, false)")
+                self._line(buf, indent, f'if {rc_v} < 0 {{ panic("{self._cap_msg(cinfo)}") }}')
+                self._line(buf, indent, f"for {ri_v} in 0..<usize({rc_v}) {{")
+                self._line(buf, indent + 1, f"{dst}->append_mut({cinfo.row_type} {{ c0: {lo_v}.add(q128_from_i64(i64({ri_v}))) }})")
+                self._line(buf, indent, "}")
+            else:
+                cur_v = self._tmp("lcur")
+                self._line(buf, indent, f"let {lo_v}: i64 = {lo}")
+                self._line(buf, indent, f"let {hi_v}: i64 = {hi}")
+                self._line(buf, indent, f"{dst}.len = 0")
+                self._line(buf, indent, f"if {lo_v} < {hi_v} {{")
+                self._line(buf, indent + 1, f"var {cur_v}: i64 = {lo_v}")
+                self._line(buf, indent + 1, "for {")
+                self._line(buf, indent + 2, f"{dst}->append_mut({cinfo.row_type} {{ c0: {cur_v} }})")
+                self._line(buf, indent + 2, f"{cur_v} = {cur_v} + 1")
+                self._line(buf, indent + 2, f"if {cur_v} == {hi_v} {{ break }}")
+                self._line(buf, indent + 1, "}")
+                self._line(buf, indent, "}")
             return
 
         if op == "list_append":
@@ -3515,7 +3676,7 @@ class CodeEmitter:
         if op == "list_replace_at":
             self.helpers.add(f"{cinfo.cid}_replace_at_mut")
             self._emit_into(dst, dst_ty, a[0], buf, indent, state_var)
-            iv = self._emit_expr(a[1], buf, indent, state_var)
+            iv = self._int_to_i64_checked(self._emit_expr(a[1], buf, indent, state_var))
             r = self._pack_container_row(cinfo, a[2], buf, indent, state_var)
             self._line(buf, indent, f"{dst}->replace_at_mut({iv}, {r})")
             return
@@ -3532,8 +3693,8 @@ class CodeEmitter:
         if op == "list_slice":
             xsv, is_sm = self._emit_expr_maybe_small(a[0], buf, indent, state_var)
             src_v = self._bind_stable(xsv, cinfo.small_type if is_sm else cinfo.kova_type, "lss", buf, indent, state_var)
-            lo = self._emit_expr(a[1], buf, indent, state_var)
-            hi = self._emit_expr(a[2], buf, indent, state_var)
+            lo = self._int_to_i64_checked(self._emit_expr(a[1], buf, indent, state_var))
+            hi = self._int_to_i64_checked(self._emit_expr(a[2], buf, indent, state_var))
             lo_v = self._tmp("lslo")
             hi_v = self._tmp("lshi")
             qi = self._tmp("lsi")
@@ -3555,7 +3716,8 @@ class CodeEmitter:
             if (linfo.inner_cap if is_sm else linfo.top_cap) > cinfo.top_cap:
                 self._line(buf, indent, f'if {src_v}.len > {cinfo.top_cap} {{ panic("{self._cap_msg(cinfo)}") }}')
             ii = self._tmp("ii")
-            self._line(buf, indent, f"for {ii} in 0..<{src_v}.len {{ {dst}.items[{ii}] = {cinfo.row_type} {{ c0: i64({ii}) }} }}")
+            c0_expr = self._from_i64_to_int(f"i64({ii})")
+            self._line(buf, indent, f"for {ii} in 0..<{src_v}.len {{ {dst}.items[{ii}] = {cinfo.row_type} {{ c0: {c0_expr} }} }}")
             self._line(buf, indent, f"{dst}.len = {src_v}.len")
             return
 
@@ -4166,7 +4328,7 @@ class CodeEmitter:
                 self._line(buf, indent, f"{acc_v}->prepend_mut({rv})")
             return
         if op == "list_replace_at" and self._is_fold_acc_leaf(a[0], acc_tok):
-            iv = self._emit_expr(a[1], buf, indent, state_var)
+            iv = self._int_to_i64_checked(self._emit_expr(a[1], buf, indent, state_var))
             r = self._pack_container_row(ainfo, a[2], buf, indent, state_var)
             iv_t = self._tmp("fai")
             rv = self._tmp("far")
@@ -4518,21 +4680,31 @@ class CodeEmitter:
                 hi = self._emit_expr(fd.coll.args[1], fn_body, 1, "s")
                 lo_v = self._tmp("flo")
                 hi_v = self._tmp("fhi")
-                self._line(fn_body, 1, f"let {lo_v}: i64 = {lo}")
-                self._line(fn_body, 1, f"let {hi_v}: i64 = {hi}")
-                self._line(fn_body, 1, f"if {lo_v} < {hi_v} && (u64.wrap({hi_v}) -% u64.wrap({lo_v})) > u64({cinfo.top_cap}) {{")
-                self._line(fn_body, 2, f'panic("{self._cap_msg(cinfo)}")')
-                self._line(fn_body, 1, "}")
-                fused_mode = "list_range"
-                fused_data = (lo_v, hi_v)
+                if self.is_i128:
+                    self.helpers.add("q128_range_len")
+                    rc_v = self._tmp("frc")
+                    self._line(fn_body, 1, f"let {lo_v}: Qint128 = {lo}")
+                    self._line(fn_body, 1, f"let {hi_v}: Qint128 = {hi}")
+                    self._line(fn_body, 1, f"let {rc_v}: i64 = {lo_v}.range_len_or_ovf({hi_v}, {cinfo.top_cap}, false)")
+                    self._line(fn_body, 1, f'if {rc_v} < 0 {{ panic("{self._cap_msg(cinfo)}") }}')
+                    fused_mode = "list_range_128"
+                    fused_data = (lo_v, rc_v)
+                else:
+                    self._line(fn_body, 1, f"let {lo_v}: i64 = {lo}")
+                    self._line(fn_body, 1, f"let {hi_v}: i64 = {hi}")
+                    self._line(fn_body, 1, f"if {lo_v} < {hi_v} && (u64.wrap({hi_v}) -% u64.wrap({lo_v})) > u64({cinfo.top_cap}) {{")
+                    self._line(fn_body, 2, f'panic("{self._cap_msg(cinfo)}")')
+                    self._line(fn_body, 1, "}")
+                    fused_mode = "list_range"
+                    fused_data = (lo_v, hi_v)
             elif fd.op == "list_foldl" and fd.coll.op == "list_slice" and not self._is_cached(fd.coll):
                 xs_e, lo_e, hi_e = fd.coll.args[0], fd.coll.args[1], fd.coll.args[2]
                 assert isinstance(xs_e.ty, ListT)
                 linfo = self.reg.register_container(xs_e.ty)
                 xsv, is_sm = self._emit_expr_maybe_small(xs_e, fn_body, 1, "s")
                 src_v = self._bind_stable(xsv, linfo.small_type if is_sm else linfo.kova_type, "fslsrc", fn_body, 1, "s")
-                lo = self._emit_expr(lo_e, fn_body, 1, "s")
-                hi = self._emit_expr(hi_e, fn_body, 1, "s")
+                lo = self._int_to_i64_checked(self._emit_expr(lo_e, fn_body, 1, "s"))
+                hi = self._int_to_i64_checked(self._emit_expr(hi_e, fn_body, 1, "s"))
                 lo_v = self._tmp("fslo")
                 hi_v = self._tmp("fshi")
                 self._line(fn_body, 1, f"let {lo_v}: i64 = {lo}")
@@ -4579,13 +4751,23 @@ class CodeEmitter:
                     hi = self._emit_expr(fd.coll.args[1], fn_body, 1, "s")
                     lo_v = self._tmp("frlo")
                     hi_v = self._tmp("frhi")
-                    self._line(fn_body, 1, f"let {lo_v}: i64 = {lo}")
-                    self._line(fn_body, 1, f"let {hi_v}: i64 = {hi}")
-                    self._line(fn_body, 1, f"if {lo_v} <= {hi_v} && (u64.wrap({hi_v}) -% u64.wrap({lo_v})) >= u64({cinfo.top_cap}) {{")
-                    self._line(fn_body, 2, f'panic("{self._cap_msg(cinfo)}")')
-                    self._line(fn_body, 1, "}")
-                    fused_mode = "set_range"
-                    fused_data = (lo_v, hi_v)
+                    if self.is_i128:
+                        self.helpers.add("q128_range_len")
+                        rc_v = self._tmp("frc")
+                        self._line(fn_body, 1, f"let {lo_v}: Qint128 = {lo}")
+                        self._line(fn_body, 1, f"let {hi_v}: Qint128 = {hi}")
+                        self._line(fn_body, 1, f"let {rc_v}: i64 = {lo_v}.range_len_or_ovf({hi_v}, {cinfo.top_cap}, true)")
+                        self._line(fn_body, 1, f'if {rc_v} < 0 {{ panic("{self._cap_msg(cinfo)}") }}')
+                        fused_mode = "set_range_128"
+                        fused_data = (lo_v, rc_v)
+                    else:
+                        self._line(fn_body, 1, f"let {lo_v}: i64 = {lo}")
+                        self._line(fn_body, 1, f"let {hi_v}: i64 = {hi}")
+                        self._line(fn_body, 1, f"if {lo_v} <= {hi_v} && (u64.wrap({hi_v}) -% u64.wrap({lo_v})) >= u64({cinfo.top_cap}) {{")
+                        self._line(fn_body, 2, f'panic("{self._cap_msg(cinfo)}")')
+                        self._line(fn_body, 1, "}")
+                        fused_mode = "set_range"
+                        fused_data = (lo_v, hi_v)
 
             if fused_mode == "plain":
                 xs, xs_sm = self._emit_expr_maybe_small(fd.coll, fn_body, 1, "s")
@@ -4613,7 +4795,18 @@ class CodeEmitter:
             hdr_pos = len(fn_body)
             n_close = 1
             body_ind = 2
-            if fused_mode == "list_range":
+            if fused_mode in ("list_range_128", "set_range_128"):
+                lo_v, rc_v = fused_data
+                idx_v = self._tmp("fi") if uses_row else "_"
+                self._line(fn_body, 1, f"for {idx_v} in 0..<usize({rc_v}) {{")
+                if uses_row:
+                    self.helpers.add("q128_add")
+                    self.helpers.add("q128_from_i64")
+                    rv = self._tmp("frow")
+                    self._line(fn_body, 2, f"let {rv}: {cinfo.row_type} = {cinfo.row_type} {{ c0: {lo_v}.add(q128_from_i64(i64({idx_v}))) }}")
+                    self.immut_vars.add(rv)
+                    self.rows[(row_kind, fd.row_tok)] = (rv, fd.elem_type, True)
+            elif fused_mode == "list_range":
                 lo_v, hi_v = fused_data
                 rcnt_v = self._tmp("frcnt")
                 idx_v = self._tmp("fi") if uses_row else "_"
@@ -4670,7 +4863,9 @@ class CodeEmitter:
                 idx_v = self._tmp("fi") if uses_row else "_"
                 if uses_row:
                     arr_v = self._tmp("fca")
-                    self._line(fn_body, 1, f"let {arr_v}: [{len(cvals)}]i64 = [{', '.join(_i64_lit(c) for c in cvals)}]")
+                    et_k = self.reg.kova_type(cinfo.leaves[0])
+                    lit_fn = _q128_lit if self._is_q128(cinfo.leaves[0]) else _i64_lit
+                    self._line(fn_body, 1, f"let {arr_v}: [{len(cvals)}]{et_k} = [{', '.join(lit_fn(c) for c in cvals)}]")
                     self._line(fn_body, 1, f"for {idx_v} in 0..<usize({len(cvals)}) {{")
                     rv = self._tmp("frow")
                     self._line(fn_body, 2, f"let {rv}: {cinfo.row_type} = {cinfo.row_type} {{ c0: {arr_v}[{idx_v}] }}")
@@ -4695,7 +4890,8 @@ class CodeEmitter:
                 self._line(fn_body, 1, f"for {idx_v} in 0..<{src_v}.len {{")
                 if uses_row:
                     rv = self._tmp("frow")
-                    self._line(fn_body, 2, f"let {rv}: {cinfo.row_type} = {cinfo.row_type} {{ c0: i64({idx_v}) }}")
+                    c0_expr = self._from_i64_to_int(f"i64({idx_v})")
+                    self._line(fn_body, 2, f"let {rv}: {cinfo.row_type} = {cinfo.row_type} {{ c0: {c0_expr} }}")
                     self.immut_vars.add(rv)
                     self.rows[(row_kind, fd.row_tok)] = (rv, fd.elem_type, True)
             else:
@@ -4717,14 +4913,30 @@ class CodeEmitter:
             self.loop_hoist_stack.append(hoists)
             self.scopes.append({})
             try:
-                for s_elem, s_val in fd.sentinel_checks:
-                    ev_s = self._emit_expr(s_elem, fn_body, body_ind, "s")
-                    sv_s = self._emit_expr(s_val, fn_body, body_ind, "s")
-                    self._line(
-                        fn_body,
-                        body_ind,
-                        f'if ({ev_s}) == ({sv_s}) {{ panic("quint-kova: sentinel value inside Set.fold") }}',
-                    )
+                for s_guard, s_elem, s_val in fd.sentinel_checks:
+                    if s_guard is not None:
+                        gv_s = self._emit_expr(s_guard, fn_body, body_ind, "s")
+                        self._line(fn_body, body_ind, f"if ({gv_s}) != 0 {{")
+                        self.scopes.append({})
+                        try:
+                            ev_s = self._emit_expr(s_elem, fn_body, body_ind + 1, "s")
+                            sv_s = self._emit_expr(s_val, fn_body, body_ind + 1, "s")
+                        finally:
+                            self.scopes.pop()
+                        self._line(
+                            fn_body,
+                            body_ind + 1,
+                            f'if ({ev_s}) == ({sv_s}) {{ panic("quint-kova: sentinel value inside Set.fold") }}',
+                        )
+                        self._line(fn_body, body_ind, "}")
+                    else:
+                        ev_s = self._emit_expr(s_elem, fn_body, body_ind, "s")
+                        sv_s = self._emit_expr(s_val, fn_body, body_ind, "s")
+                        self._line(
+                            fn_body,
+                            body_ind,
+                            f'if ({ev_s}) == ({sv_s}) {{ panic("quint-kova: sentinel value inside Set.fold") }}',
+                        )
                 did_inplace = False
                 if len(acc_leaves) == 1 and not isinstance(acc_leaves[0], ScalarT):
                     ainfo = self.reg.register_container(acc_leaves[0])
@@ -4738,12 +4950,34 @@ class CodeEmitter:
                         else:
                             self._emit_compound_into(acc_v, fd.acc_type, fd.body_leaves, {}, tuple(range(len(acc_leaves))), fn_body, body_ind, "s")
                     elif uses_out:
-                        nxt_e = self._pack_compound(fd.acc_type, fd.body_leaves, fn_body, body_ind, "s")
                         if len(acc_leaves) == 1:
+                            nxt_e = self._pack_compound(fd.acc_type, fd.body_leaves, fn_body, body_ind, "s")
                             self._emit_copy_into_dst(acc_v, acc_leaves[0], nxt_e, False, fn_body, body_ind)
                         else:
-                            nxt_v = self._bind_stable(nxt_e, acc_kty, "fnxt", fn_body, body_ind, "s")
-                            self._emit_copy_val_into_dst(acc_v, fd.acc_type, nxt_v, fn_body, body_ind)
+                            # Stack-safe leaf-by-leaf commit into `out.c{j}`: avoids allocating
+                            # full `Comp` structs on stack and skips unchanged `out.c{j}` fields!
+                            staged_updates: list[tuple[int, LeafT, str]] = []
+                            for j, (lf, be) in enumerate(zip(acc_leaves, fd.body_leaves)):
+                                dst_f = f"{acc_v}.c{j}"
+                                ptgt, peffs = self._resolve_pure_leaf(be, {})
+                                if ptgt == ("fold_acc", fd.acc_tok, j) and not peffs:
+                                    continue
+                                val_j = self._emit_expr(be, fn_body, body_ind, "s")
+                                if val_j == dst_f:
+                                    continue
+                                if isinstance(lf, ScalarT):
+                                    sv = self._tmp("fsv")
+                                    self._line(fn_body, body_ind, f"let {sv}: {self.reg.kova_type(lf)} = {val_j}")
+                                    staged_updates.append((j, lf, sv))
+                                elif val_j.startswith(f"{acc_v}."):
+                                    # Aliases another field of `out` (e.g. swap) -> snapshot into arena buffer.
+                                    snap_v = self._alloc_buf_var(lf, "fsnp", fn_body, body_ind)
+                                    self._emit_copy_into_dst(snap_v, lf, val_j, False, fn_body, body_ind)
+                                    staged_updates.append((j, lf, snap_v))
+                                else:
+                                    staged_updates.append((j, lf, val_j))
+                            for j, lf, ref_j in staged_updates:
+                                self._emit_copy_into_dst(f"{acc_v}.c{j}", lf, ref_j, False, fn_body, body_ind)
                     else:
                         nxt_e = self._pack_compound(fd.acc_type, fd.body_leaves, fn_body, body_ind, "s")
                         self._line(fn_body, body_ind, f"{acc_v} = {nxt_e}")
@@ -4978,7 +5212,7 @@ class CodeEmitter:
                 # Touch s.s0 to avoid unused `s: mut State` warning when init leaves every slot at zero.
                 slot0 = self.m.slots[0]
                 if isinstance(slot0.ty, ScalarT):
-                    self._line(fn_body, 1, "s.s0 = 0")
+                    self._line(fn_body, 1, f"s.s0 = {_q128_lit(0) if self._is_q128(slot0.ty) else '0'}")
                 else:
                     self._line(fn_body, 1, "s.s0.len = 0")
         elif changed:
@@ -5129,7 +5363,7 @@ class CodeEmitter:
                             _emit_mut_line(f"{s_field}->append_mut({rv})")
                         elif op_kind == "list_replace_at":
                             idx_e, elem_l = payload
-                            iv = self._emit_expr(idx_e, fn_body, 1, "s")
+                            iv = self._int_to_i64_checked(self._emit_expr(idx_e, fn_body, 1, "s"))
                             r = self._pack_container_row(cinfo, elem_l, fn_body, 1, "s")
                             iv_t = self._tmp("cri")
                             rv = self._tmp("crr")
@@ -5199,7 +5433,7 @@ class CodeEmitter:
                             commit_lines.append(f"{s_field} = {val}")
                         else:
                             tv = self._tmp("ns")
-                            self._line(fn_body, 1, f"let {tv}: i64 = {val}")
+                            self._line(fn_body, 1, f"let {tv}: {kty} = {val}")
                             commit_lines.append(f"{s_field} = {tv}")
                     else:
                         cinfo = self.reg.register_container(slot.ty)
@@ -5261,6 +5495,13 @@ class CodeEmitter:
                 lo_v = self._tmp("drl")
                 hi_v = self._tmp("drh")
                 cv = self._tmp("drc")
+                if self.is_i128:
+                    self.helpers.add("q128_range_len")
+                    self._line(buf, indent, f"let {lo_v}: Qint128 = {lo}")
+                    self._line(buf, indent, f"let {hi_v}: Qint128 = {hi}")
+                    self._line(buf, indent, f"let {cv}: i64 = {lo_v}.range_len_or_ovf({hi_v}, {sinfo.top_cap}, true)")
+                    self._line(buf, indent, f'if {cv} < 0 {{ panic("{self._cap_msg(sinfo)}") }}')
+                    return cv, None, None
                 self._line(buf, indent, f"let {lo_v}: i64 = {lo}")
                 self._line(buf, indent, f"let {hi_v}: i64 = {hi}")
                 self._line(buf, indent, f"var {cv}: i64 = 0")
@@ -6063,11 +6304,12 @@ class CodeEmitter:
         # State equality
         self._line(buf, 0, "fn (a: State) == (b: State) bool {")
         for slot in self.m.slots:
-            if isinstance(slot.ty, ScalarT):
+            if isinstance(slot.ty, ScalarT) and not self._is_q128(slot.ty):
                 self._line(buf, 1, f"if a.s{slot.index} != b.s{slot.index} {{ return false }}")
             else:
-                info = self.reg.register_container(slot.ty)
-                self.helpers.add(f"{info.cid}_eq")
+                if not isinstance(slot.ty, ScalarT):
+                    info = self.reg.register_container(slot.ty)
+                    self.helpers.add(f"{info.cid}_eq")
                 self._line(buf, 1, f"if !(a.s{slot.index} == b.s{slot.index}) {{ return false }}")
         self._line(buf, 1, "return true")
         self._line(buf, 0, "}")
@@ -6077,7 +6319,11 @@ class CodeEmitter:
         self._line(buf, 1, "var h: u64 = 1469598103934665603")
         for slot in self.m.slots:
             if isinstance(slot.ty, ScalarT):
-                self._line(buf, 1, f"h = (h ^ u64.wrap(s.s{slot.index})) *% 1099511628211")
+                if self._is_q128(slot.ty):
+                    self.helpers.add("q128_digest")
+                    self._line(buf, 1, f"h = s.s{slot.index}.digest(h)")
+                else:
+                    self._line(buf, 1, f"h = (h ^ u64.wrap(s.s{slot.index})) *% 1099511628211")
             else:
                 info = self.reg.register_container(slot.ty)
                 self.helpers.add(f"{info.cid}_digest")
@@ -6090,7 +6336,11 @@ class CodeEmitter:
         self._line(buf, 1, "var s = zero_state()")
         for slot in self.m.slots:
             if isinstance(slot.ty, ScalarT):
-                self._line(buf, 1, f"s.s{slot.index} = r->next_i64()")
+                if self._is_q128(slot.ty):
+                    self.helpers.add("q128_read")
+                    self._line(buf, 1, f"s.s{slot.index} = r->next_q128()")
+                else:
+                    self._line(buf, 1, f"s.s{slot.index} = r->next_i64()")
             else:
                 info = self.reg.register_container(slot.ty)
                 self.helpers.add(f"{info.cid}_read")
@@ -6107,6 +6357,33 @@ class CodeEmitter:
             changed = False
             snap = list(self.helpers)
             for h in snap:
+                if h == "q128_mul":
+                    for dep in ("q128_abs_u128", "q128_mul_u64_wide", "q128_from_signed_mag"):
+                        if dep not in self.helpers:
+                            self.helpers.add(dep)
+                            changed = True
+                elif h in ("q128_div", "q128_rem"):
+                    for dep in ("q128_abs_u128", "q128_divmod", "q128_from_signed_mag"):
+                        if dep not in self.helpers:
+                            self.helpers.add(dep)
+                            changed = True
+                elif h == "q128_pow":
+                    if "q128_mul" not in self.helpers:
+                        self.helpers.add("q128_mul")
+                        changed = True
+                elif h == "q128_range_len":
+                    if "q128_cmp" not in self.helpers:
+                        self.helpers.add("q128_cmp")
+                        changed = True
+                elif h == "q128_read":
+                    if "q128_from_signed_mag" not in self.helpers:
+                        self.helpers.add("q128_from_signed_mag")
+                        changed = True
+                elif h == "q128_to_str":
+                    for dep in ("q128_abs_u128", "q128_divmod"):
+                        if dep not in self.helpers:
+                            self.helpers.add(dep)
+                            changed = True
                 for info in self.reg.order:
                     cid = info.cid
                     if not h.startswith(f"{cid}_"):
@@ -6139,7 +6416,9 @@ class CodeEmitter:
                         needed.append(f"{cid}_row_cmp")
                     elif op == "row_cmp":
                         for lf in info.leaves:
-                            if not isinstance(lf, ScalarT):
+                            if self._is_q128(lf):
+                                needed.append("q128_cmp")
+                            elif not isinstance(lf, ScalarT):
                                 ch = self.reg.by_type[lf]
                                 if ch.has_small:
                                     self.reg.small_needed.add(ch.cid)
@@ -6148,7 +6427,9 @@ class CodeEmitter:
                                     needed.append(f"{ch.cid}_cmp")
                     elif op == "row_cmp_key":
                         for lf in info.leaves[: info.key_leaf_count]:
-                            if not isinstance(lf, ScalarT):
+                            if self._is_q128(lf):
+                                needed.append("q128_cmp")
+                            elif not isinstance(lf, ScalarT):
                                 ch = self.reg.by_type[lf]
                                 if ch.has_small:
                                     self.reg.small_needed.add(ch.cid)
@@ -6215,7 +6496,9 @@ class CodeEmitter:
                         self.reg.small_needed.add(cid)
                     elif op == "digest":
                         for lf in info.leaves:
-                            if not isinstance(lf, ScalarT):
+                            if self._is_q128(lf):
+                                needed.append("q128_digest")
+                            elif not isinstance(lf, ScalarT):
                                 ch = self.reg.by_type[lf]
                                 if ch.has_small:
                                     self.reg.small_needed.add(ch.cid)
@@ -6224,7 +6507,9 @@ class CodeEmitter:
                                     needed.append(f"{ch.cid}_digest")
                     elif op == "small_digest":
                         for lf in info.leaves:
-                            if not isinstance(lf, ScalarT):
+                            if self._is_q128(lf):
+                                needed.append("q128_digest")
+                            elif not isinstance(lf, ScalarT):
                                 ch = self.reg.by_type[lf]
                                 if ch.has_small:
                                     self.reg.small_needed.add(ch.cid)
@@ -6240,7 +6525,9 @@ class CodeEmitter:
                         else:
                             needed.append(f"{cid}_put_mut")
                         for lf in info.leaves:
-                            if not isinstance(lf, ScalarT):
+                            if self._is_q128(lf):
+                                needed.append("q128_read")
+                            elif not isinstance(lf, ScalarT):
                                 ch = self.reg.by_type[lf]
                                 needed.append(f"{ch.cid}_read")
                                 if ch.has_small:
@@ -6423,6 +6710,265 @@ class CodeEmitter:
                 "}",
             ])
 
+        if self.is_i128:
+            out.extend([
+                "struct Qint128 implements std::Equality { hi: i64, lo: u64 }",
+                "fn (a: Qint128) == (b: Qint128) bool { return a.hi == b.hi && a.lo == b.lo }",
+            ])
+            if "q128_touch" in self.helpers:
+                out.append("fn (_: Qint128).touch() {}")
+            if "q128_cmp" in self.helpers:
+                out.extend([
+                    "fn (a: Qint128).cmp(b: Qint128) i64 {",
+                    "    if a.hi < b.hi { return -1 }",
+                    "    if a.hi > b.hi { return 1 }",
+                    "    if a.lo < b.lo { return -1 }",
+                    "    if a.lo > b.lo { return 1 }",
+                    "    return 0",
+                    "}",
+                ])
+            if "q128_from_i64" in self.helpers:
+                out.extend([
+                    "fn q128_from_i64(v: i64) Qint128 {",
+                    "    if v < 0 { return Qint128 { hi: -1, lo: u64.wrap(v) } }",
+                    "    return Qint128 { hi: 0, lo: u64.wrap(v) }",
+                    "}",
+                ])
+            if "q128_to_i64_checked" in self.helpers:
+                out.extend([
+                    "fn (a: Qint128).to_i64_checked() i64 {",
+                    "    if (a.hi == 0 && a.lo <= 9223372036854775807) || (a.hi == -1 && a.lo >= 9223372036854775808) {",
+                    "        return i64.wrap(a.lo)",
+                    "    }",
+                    '    panic("quint-kova: integer index out of i64 range")',
+                    "}",
+                ])
+            if any(k in self.helpers for k in ("q128_abs_u128", "q128_mul_u64_wide", "q128_divmod")):
+                out.append("struct Q128u { hi: u64, lo: u64 }")
+            if "q128_divmod" in self.helpers:
+                out.append("struct Q128dm { q_hi: u64, q_lo: u64, r_hi: u64, r_lo: u64 }")
+            if "q128_abs_u128" in self.helpers:
+                out.extend([
+                    "fn (a: Qint128).abs_u128() Q128u {",
+                    "    if a.hi >= 0 { return Q128u { hi: u64.wrap(a.hi), lo: a.lo } }",
+                    "    let lo: u64 = u64(0) -% a.lo",
+                    "    var hi: u64 = u64(0) -% u64.wrap(a.hi)",
+                    "    if a.lo != 0 { hi = hi -% 1 }",
+                    "    return Q128u { hi: hi, lo: lo }",
+                    "}",
+                ])
+            if "q128_from_signed_mag" in self.helpers:
+                out.extend([
+                    "fn q128_from_signed_mag(neg: bool, hi: u64, lo: u64) Qint128 {",
+                    "    if neg {",
+                    '        if hi > 9223372036854775808 || (hi == 9223372036854775808 && lo > 0) { panic("quint-kova: integer overflow") }',
+                    "        let rlo: u64 = u64(0) -% lo",
+                    "        var rhi: u64 = u64(0) -% hi",
+                    "        if lo != 0 { rhi = rhi -% 1 }",
+                    "        return Qint128 { hi: i64.wrap(rhi), lo: rlo }",
+                    "    }",
+                    '    if hi >= 9223372036854775808 { panic("quint-kova: integer overflow") }',
+                    "    return Qint128 { hi: i64.wrap(hi), lo: lo }",
+                    "}",
+                ])
+            if "q128_neg" in self.helpers:
+                out.extend([
+                    "fn (a: Qint128).neg() Qint128 {",
+                    '    if a.hi == (-9223372036854775807 - 1) && a.lo == 0 { panic("quint-kova: integer overflow") }',
+                    "    let lo: u64 = u64(0) -% a.lo",
+                    "    var hi: u64 = u64(0) -% u64.wrap(a.hi)",
+                    "    if a.lo != 0 { hi = hi -% 1 }",
+                    "    return Qint128 { hi: i64.wrap(hi), lo: lo }",
+                    "}",
+                ])
+            if "q128_add" in self.helpers:
+                out.extend([
+                    "fn (a: Qint128).add(b: Qint128) Qint128 {",
+                    "    let lo: u64 = a.lo +% b.lo",
+                    "    var carry: u64 = 0",
+                    "    if lo < a.lo { carry = 1 }",
+                    "    let hi_u: u64 = (u64.wrap(a.hi) +% u64.wrap(b.hi)) +% carry",
+                    "    let hi: i64 = i64.wrap(hi_u)",
+                    '    if (a.hi >= 0 && b.hi >= 0 && hi < 0) || (a.hi < 0 && b.hi < 0 && hi >= 0) { panic("quint-kova: integer overflow") }',
+                    "    return Qint128 { hi: hi, lo: lo }",
+                    "}",
+                ])
+            if "q128_sub" in self.helpers:
+                out.extend([
+                    "fn (a: Qint128).sub(b: Qint128) Qint128 {",
+                    "    let lo: u64 = a.lo -% b.lo",
+                    "    var borrow: u64 = 0",
+                    "    if a.lo < b.lo { borrow = 1 }",
+                    "    let hi_u: u64 = (u64.wrap(a.hi) -% u64.wrap(b.hi)) -% borrow",
+                    "    let hi: i64 = i64.wrap(hi_u)",
+                    '    if (a.hi >= 0 && b.hi < 0 && hi < 0) || (a.hi < 0 && b.hi >= 0 && hi >= 0) { panic("quint-kova: integer overflow") }',
+                    "    return Qint128 { hi: hi, lo: lo }",
+                    "}",
+                ])
+            if "q128_mul_u64_wide" in self.helpers:
+                out.extend([
+                    "fn q128_mul_u64_wide(x: u64, y: u64) Q128u {",
+                    "    let a0: u64 = x & 0xFFFFFFFF",
+                    "    let a1: u64 = x >> 32",
+                    "    let b0: u64 = y & 0xFFFFFFFF",
+                    "    let b1: u64 = y >> 32",
+                    "    let p00: u64 = a0 * b0",
+                    "    let p01: u64 = a0 * b1",
+                    "    let p10: u64 = a1 * b0",
+                    "    let p11: u64 = a1 * b1",
+                    "    let mid: u64 = (p00 >> 32) +% (p01 & 0xFFFFFFFF) +% (p10 & 0xFFFFFFFF)",
+                    "    let lo: u64 = (p00 & 0xFFFFFFFF) | ((mid & 0xFFFFFFFF) << 32)",
+                    "    let hi: u64 = p11 +% (p01 >> 32) +% (p10 >> 32) +% (mid >> 32)",
+                    "    return Q128u { hi: hi, lo: lo }",
+                    "}",
+                ])
+            if "q128_mul" in self.helpers:
+                out.extend([
+                    "fn (a: Qint128).mul(b: Qint128) Qint128 {",
+                    "    if (a.hi == 0 && a.lo == 0) || (b.hi == 0 && b.lo == 0) { return Qint128 { hi: 0, lo: 0 } }",
+                    "    let neg: bool = (a.hi < 0) != (b.hi < 0)",
+                    "    let au = a.abs_u128()",
+                    "    let bu = b.abs_u128()",
+                    '    if au.hi != 0 && bu.hi != 0 { panic("quint-kova: integer overflow") }',
+                    "    let prod = q128_mul_u64_wide(au.lo, bu.lo)",
+                    "    var p_hi: u64 = prod.hi",
+                    "    let p_lo: u64 = prod.lo",
+                    "    if au.hi != 0 {",
+                    "        let cr = q128_mul_u64_wide(au.hi, bu.lo)",
+                    '        if cr.hi != 0 { panic("quint-kova: integer overflow") }',
+                    "        let nh: u64 = p_hi +% cr.lo",
+                    '        if nh < p_hi { panic("quint-kova: integer overflow") }',
+                    "        p_hi = nh",
+                    "    } else if bu.hi != 0 {",
+                    "        let cr = q128_mul_u64_wide(bu.hi, au.lo)",
+                    '        if cr.hi != 0 { panic("quint-kova: integer overflow") }',
+                    "        let nh: u64 = p_hi +% cr.lo",
+                    '        if nh < p_hi { panic("quint-kova: integer overflow") }',
+                    "        p_hi = nh",
+                    "    }",
+                    "    return q128_from_signed_mag(neg, p_hi, p_lo)",
+                    "}",
+                ])
+            if "q128_divmod" in self.helpers:
+                out.extend([
+                    "fn (n: Q128u).divmod(d: Q128u) Q128dm {",
+                    "    if n.hi == 0 && d.hi == 0 {",
+                    "        return Q128dm { q_hi: 0, q_lo: n.lo / d.lo, r_hi: 0, r_lo: n.lo % d.lo }",
+                    "    }",
+                    "    var q_hi: u64 = 0",
+                    "    var q_lo: u64 = 0",
+                    "    var r_hi: u64 = 0",
+                    "    var r_lo: u64 = 0",
+                    "    var i: usize = 128",
+                    "    for i > 0 {",
+                    "        i -= 1",
+                    "        var bit_n: u64 = 0",
+                    "        if i >= 64 { bit_n = (n.hi >> u64(i - 64)) & 1 } else { bit_n = (n.lo >> u64(i)) & 1 }",
+                    "        r_hi = (r_hi << 1) | (r_lo >> 63)",
+                    "        r_lo = (r_lo << 1) | bit_n",
+                    "        if r_hi > d.hi || (r_hi == d.hi && r_lo >= d.lo) {",
+                    "            var brw: u64 = 0",
+                    "            if r_lo < d.lo { brw = 1 }",
+                    "            r_lo = r_lo -% d.lo",
+                    "            r_hi = (r_hi -% d.hi) -% brw",
+                    "            if i >= 64 { q_hi = q_hi | (u64(1) << u64(i - 64)) } else { q_lo = q_lo | (u64(1) << u64(i)) }",
+                    "        }",
+                    "    }",
+                    "    return Q128dm { q_hi: q_hi, q_lo: q_lo, r_hi: r_hi, r_lo: r_lo }",
+                    "}",
+                ])
+            if "q128_div" in self.helpers:
+                out.extend([
+                    "fn (a: Qint128).div(b: Qint128) Qint128 {",
+                    '    if b.hi == 0 && b.lo == 0 { panic("quint-kova: division by zero") }',
+                    '    if a.hi == (-9223372036854775807 - 1) && a.lo == 0 && b.hi == -1 && b.lo == 18446744073709551615 { panic("quint-kova: integer overflow") }',
+                    "    let dm = a.abs_u128().divmod(b.abs_u128())",
+                    "    let neg: bool = (a.hi < 0) != (b.hi < 0)",
+                    "    return q128_from_signed_mag(neg, dm.q_hi, dm.q_lo)",
+                    "}",
+                ])
+            if "q128_rem" in self.helpers:
+                out.extend([
+                    "fn (a: Qint128).rem(b: Qint128) Qint128 {",
+                    '    if b.hi == 0 && b.lo == 0 { panic("quint-kova: modulo by zero") }',
+                    "    if a.hi == (-9223372036854775807 - 1) && a.lo == 0 && b.hi == -1 && b.lo == 18446744073709551615 { return Qint128 { hi: 0, lo: 0 } }",
+                    "    let dm = a.abs_u128().divmod(b.abs_u128())",
+                    "    return q128_from_signed_mag(a.hi < 0, dm.r_hi, dm.r_lo)",
+                    "}",
+                ])
+            if "q128_pow" in self.helpers:
+                out.extend([
+                    "fn (base: Qint128).pow(exp: Qint128) Qint128 {",
+                    '    if exp.hi < 0 { panic("quint-kova: negative exponent") }',
+                    '    if base.hi == 0 && base.lo == 0 && exp.hi == 0 && exp.lo == 0 { panic("quint-kova: 0^0 undefined") }',
+                    "    var res = Qint128 { hi: 0, lo: 1 }",
+                    "    if exp.hi == 0 && exp.lo == 0 { return res }",
+                    "    if base.hi == 0 && base.lo == 0 { return Qint128 { hi: 0, lo: 0 } }",
+                    "    if base.hi == 0 && base.lo == 1 { return res }",
+                    "    if base.hi == -1 && base.lo == 18446744073709551615 {",
+                    "        if (exp.lo & 1) == 0 { return res }",
+                    "        return base",
+                    "    }",
+                    '    if exp.hi != 0 || exp.lo >= 128 { panic("quint-kova: integer overflow") }',
+                    "    var b = base",
+                    "    var e: u64 = exp.lo",
+                    "    for e > 0 {",
+                    "        if (e & 1) != 0 { res = res.mul(b) }",
+                    "        e = e >> 1",
+                    "        if e > 0 { b = b.mul(b) }",
+                    "    }",
+                    "    return res",
+                    "}",
+                ])
+            if "q128_range_len" in self.helpers:
+                out.extend([
+                    "fn (lo: Qint128).range_len_or_ovf(hi: Qint128, cap: usize, inclusive: bool) i64 {",
+                    "    let cmp_lh = lo.cmp(hi)",
+                    "    if inclusive { if cmp_lh > 0 { return 0 } } else { if cmp_lh >= 0 { return 0 } }",
+                    "    let dlo: u64 = hi.lo -% lo.lo",
+                    "    var brw: u64 = 0",
+                    "    if hi.lo < lo.lo { brw = 1 }",
+                    "    let dhi: u64 = (u64.wrap(hi.hi) -% u64.wrap(lo.hi)) -% brw",
+                    "    if dhi != 0 { return -1 }",
+                    "    if inclusive {",
+                    "        if dlo >= u64(cap) { return -1 }",
+                    "        return i64(dlo) + 1",
+                    "    }",
+                    "    if dlo > u64(cap) { return -1 }",
+                    "    return i64(dlo)",
+                    "}",
+                ])
+            if "q128_digest" in self.helpers:
+                out.extend([
+                    "fn (v: Qint128).digest(seed: u64) u64 {",
+                    "    let h: u64 = (seed ^ u64.wrap(v.hi)) *% 1099511628211",
+                    "    return (h ^ v.lo) *% 1099511628211",
+                    "}",
+                ])
+            if "q128_to_str" in self.helpers:
+                out.extend([
+                    "fn (v: Qint128).to_str() String {",
+                    '    if v.hi == 0 && v.lo == 0 { return "0" }',
+                    "    let neg: bool = v.hi < 0",
+                    "    var cur = v.abs_u128()",
+                    "    let ten = Q128u { hi: 0, lo: 10 }",
+                    "    var rev: List<u8> = List<u8>.new()",
+                    "    for cur.hi != 0 || cur.lo != 0 {",
+                    "        let dm = cur.divmod(ten)",
+                    "        rev->push(u8(48 + dm.r_lo))",
+                    "        cur = Q128u { hi: dm.q_hi, lo: dm.q_lo }",
+                    "    }",
+                    "    var out: List<u8> = List<u8>.new()",
+                    "    if neg { out->push(45) }",
+                    "    var j: usize = rev.len()",
+                    "    for j > 0 {",
+                    "        j -= 1",
+                    "        out->push(rev[j])",
+                    "    }",
+                    "    return String.from(own out)",
+                    "}",
+                ])
+
         # TokReader and CLI integer parser (emitted before container read_* methods)
         out.extend([
             "struct TokReader { bytes: List<u8>, pos: usize }",
@@ -6450,6 +6996,49 @@ class CodeEmitter:
             "    }",
             "    return i64(acc)",
             "}",
+        ])
+        if self.is_i128 and "q128_read" in self.helpers:
+            out.extend([
+                "fn (r: mut TokReader)->next_q128() Qint128 {",
+                "    for r.pos < r.bytes.len() && (r.bytes[r.pos] == 32 || r.bytes[r.pos] == 10 || r.bytes[r.pos] == 13 || r.bytes[r.pos] == 9) {",
+                "        r.pos += 1",
+                "    }",
+                '    if r.pos >= r.bytes.len() { panic("quint-kova: unexpected EOF in replay trace") }',
+                "    var neg = false",
+                "    if r.bytes[r.pos] == 45 {",
+                "        neg = true",
+                "        r.pos += 1",
+                "    }",
+                "    var hi: u64 = 0",
+                "    var lo: u64 = 0",
+                "    var digits: usize = 0",
+                "    for r.pos < r.bytes.len() && r.bytes[r.pos] >= 48 && r.bytes[r.pos] <= 57 {",
+                "        let d: u64 = u64(r.bytes[r.pos] - 48)",
+                '        if hi >= 1844674407370955162 { panic("quint-kova: integer overflow in replay trace") }',
+                "        let lo2: u64 = lo << 1",
+                "        let hi2: u64 = (hi << 1) | (lo >> 63)",
+                "        let lo8: u64 = lo << 3",
+                "        let hi8: u64 = (hi << 3) | (lo >> 61)",
+                "        let nlo1: u64 = lo8 +% lo2",
+                "        var c1: u64 = 0",
+                "        if nlo1 < lo8 { c1 = 1 }",
+                "        let nhi1: u64 = (hi8 +% hi2) +% c1",
+                '        if nhi1 < hi8 { panic("quint-kova: integer overflow in replay trace") }',
+                "        let nlo2: u64 = nlo1 +% d",
+                "        var c2: u64 = 0",
+                "        if nlo2 < nlo1 { c2 = 1 }",
+                "        let nhi2: u64 = nhi1 +% c2",
+                '        if nhi2 < nhi1 { panic("quint-kova: integer overflow in replay trace") }',
+                "        hi = nhi2",
+                "        lo = nlo2",
+                "        r.pos += 1",
+                "        digits += 1",
+                "    }",
+                '    if digits == 0 { panic("quint-kova: invalid integer in replay trace") }',
+                "    return q128_from_signed_mag(neg, hi, lo)",
+                "}",
+            ])
+        out.extend([
             "fn parse_u64_arg(s: String) u64 {",
             "    let b = s.bytes()",
             "    var i: usize = 0",
@@ -6611,7 +7200,7 @@ class CodeEmitter:
                 inits = []
                 for j, lf in enumerate(info.leaves):
                     if isinstance(lf, ScalarT):
-                        inits.append(f"c{j}: 0")
+                        inits.append(f"c{j}: {_q128_lit(0) if self._is_q128(lf) else '0'}")
                     else:
                         ch = self.reg.by_type[lf]
                         inits.append(f"c{j}: empty_{ch.cid}_small()" if ch.has_small else f"c{j}: empty_{ch.cid}()")
@@ -6624,7 +7213,7 @@ class CodeEmitter:
             if info.leaves:
                 out.append(f"fn (a: {rt}) == (b: {rt}) bool {{")
                 for j, lf in enumerate(info.leaves):
-                    if isinstance(lf, ScalarT):
+                    if isinstance(lf, ScalarT) and not self._is_q128(lf):
                         out.append(f"    if a.c{j} != b.c{j} {{ return false }}")
                     else:
                         out.append(f"    if !(a.c{j} == b.c{j}) {{ return false }}")
@@ -6637,7 +7226,7 @@ class CodeEmitter:
             if info.leaves:
                 out.append(f"fn (a: {rt}).cmp(b: {rt}) i64 {{")
                 for j, lf in enumerate(info.leaves):
-                    if isinstance(lf, ScalarT):
+                    if isinstance(lf, ScalarT) and not self._is_q128(lf):
                         out.append(f"    if a.c{j} < b.c{j} {{ return -1 }}")
                         out.append(f"    if a.c{j} > b.c{j} {{ return 1 }}")
                     else:
@@ -6655,7 +7244,7 @@ class CodeEmitter:
                 out.append(f"fn (a: {rt}).cmp_key(b: {krt}) i64 {{")
                 for j in range(info.key_leaf_count):
                     lf = info.leaves[j]
-                    if isinstance(lf, ScalarT):
+                    if isinstance(lf, ScalarT) and not self._is_q128(lf):
                         out.append(f"    if a.c{j} < b.c{j} {{ return -1 }}")
                         out.append(f"    if a.c{j} > b.c{j} {{ return 1 }}")
                     else:
@@ -6720,7 +7309,7 @@ class CodeEmitter:
                     "    for i in 0..<x.len {",
                 ])
                 for j, lf in enumerate(info.leaves):
-                    if isinstance(lf, ScalarT):
+                    if isinstance(lf, ScalarT) and not self._is_q128(lf):
                         out.append(f"        h = (h ^ u64.wrap(x.items[i].c{j})) *% 1099511628211")
                     else:
                         out.append(f"        h = x.items[i].c{j}.digest(h)")
@@ -6738,12 +7327,15 @@ class CodeEmitter:
             rparts: list[str] = []
             for j, lf in enumerate(info.leaves):
                 if isinstance(lf, ScalarT):
-                    out.append(f"        let f{j}: i64 = r->next_i64()")
-                    rparts.append(f"c{j}: f{j}")
+                    if self._is_q128(lf):
+                        out.append(f"        let rf{j}: Qint128 = r->next_q128()")
+                    else:
+                        out.append(f"        let rf{j}: i64 = r->next_i64()")
+                    rparts.append(f"c{j}: rf{j}")
                 else:
                     ch = self.reg.by_type[lf]
-                    out.append(f"        let f{j}: {ch.kova_type} = r->read_{ch.cid}()")
-                    rparts.append(f"c{j}: {f'f{j}.to_small()' if ch.has_small else f'f{j}'}")
+                    out.append(f"        let rf{j}: {ch.kova_type} = r->read_{ch.cid}()")
+                    rparts.append(f"c{j}: {f'rf{j}.to_small()' if ch.has_small else f'rf{j}'}")
             rlit = f"{rt} {{ {', '.join(rparts)} }}" if rparts else f"{rt} {{ unit: 0 }}"
             add_m = "insert_mut" if info.kind == "set" else ("append_mut" if info.kind == "list" else "put_row_mut")
             out.extend([
@@ -7151,7 +7743,7 @@ class CodeEmitter:
                         "    for i in 0..<x.len {",
                     ])
                     for j, lf in enumerate(info.leaves):
-                        if isinstance(lf, ScalarT):
+                        if isinstance(lf, ScalarT) and not self._is_q128(lf):
                             out.append(f"        h = (h ^ u64.wrap(x.items[i].c{j})) *% 1099511628211")
                         else:
                             out.append(f"        h = x.items[i].c{j}.digest(h)")
@@ -7751,12 +8343,12 @@ class CodeEmitter:
                 len(groups) == 1
                 and len(groups[0]) == 1
                 and not dt.expect_fail
-                and groups[0][0][0].kind != "nondet_init_branch"
+                and not any(st.kind == "nondet_init_branch" for st in groups[0][0])
             )
             group_fn_lists: list[tuple[bool, list[str]]] = []
             c_global = 0
             for grp in groups:
-                has_nondet_init = any(cs[0].kind == "nondet_init_branch" for cs in grp)
+                has_nondet_init = any(st.kind == "nondet_init_branch" for cs in grp for st in cs)
                 g_fns: list[str] = []
                 for case_steps in grp:
                     base_name = run_fn if simple_single else f"{run_fn}_c{c_global}"
@@ -7772,7 +8364,14 @@ class CodeEmitter:
                     self._line(body, 1, t_box_decl)
                     has_trailing = len(case_steps) > 1
                     if case_steps[0].kind == "init":
-                        kw = "var" if any(st.kind == "action" for st in case_steps[1:]) else "let"
+                        kw = (
+                            "var"
+                            if any(
+                                st.kind in ("action", "init", "custom_init", "nondet_init_branch")
+                                for st in case_steps[1:]
+                            )
+                            else "let"
+                        )
                         self._line(body, 1, f"{kw} s = init_state()")
                     else:
                         assert case_steps[0].kind in ("custom_init", "nondet_init_branch")
@@ -7798,7 +8397,32 @@ class CodeEmitter:
 
                     for s_idx, st in enumerate(case_steps[1:], start=1):
                         is_last = s_idx == len(case_steps) - 1
-                        if st.kind == "action":
+                        if st.kind == "init":
+                            self._line(body, 1, "s = init_state()")
+                            self._line(body, 1, f"if check_invs && s.first_failed_invariant({t_leaf_arg}) >= 0 {{ return {fail_ret} }}")
+                        elif st.kind in ("custom_init", "nondet_init_branch"):
+                            ci_plan2: Plan = st.payload
+                            cname2 = cinit_cache.get(ci_plan2)
+                            if cname2 is None:
+                                cname2 = f"custom_init_{cinit_n}"
+                                cinit_n += 1
+                                self._emit_leaf_plan_fn(cname2, ci_plan2, 0, False, True, extra_fns)
+                                cinit_cache[ci_plan2] = cname2
+                            self._line(body, 1, "s = zero_state()")
+                            if st.kind == "nondet_init_branch":
+                                self._line(body, 1, f"if !s->{cname2}({t_leaf_arg}) {{ return 0 }}")
+                            elif dt.expect_fail and (not is_last or st.from_reps):
+                                self._line(
+                                    body,
+                                    1,
+                                    f'if !s->{cname2}({t_leaf_arg}) {{ panic("quint-kova: prior step failed before .fail()") }}',
+                                )
+                            elif dt.expect_fail and is_last:
+                                self._line(body, 1, f"if !s->{cname2}({t_leaf_arg}) {{ return {pass_ret} }}")
+                            else:
+                                self._line(body, 1, f"if !s->{cname2}({t_leaf_arg}) {{ return {fail_ret} }}")
+                            self._line(body, 1, f"if check_invs && s.first_failed_invariant({t_leaf_arg}) >= 0 {{ return {fail_ret} }}")
+                        elif st.kind == "action":
                             dtree: ActionTree = st.payload
                             dkey = (False, dtree)
                             wname = dir_cache.get(dkey)

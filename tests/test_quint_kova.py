@@ -246,20 +246,25 @@ class QuintKovaSuite(unittest.TestCase):
                 """module unsup_bigint_const {
   var x: int
   action init = x' = 0
-  action step = x' = 18446744073709551615
+  action step = x' = 340282366920938463463374607431768211456
   val inv_all = x >= 0
   run test_init = init.expect(x == 0)
 }
 """,
             ),
             (
-                "unsup_noninitial_init",
-                """module unsup_noninitial_init {
-  var x: int
-  action init = x' = 0
-  action step = x' = if (x < 3) x + 1 else 0
-  val inv_all = x >= 0
-  run test_reinit = init.then(step).then(init).expect(x == 0)
+                "unsup_filter_pick_test",
+                """module unsup_filter_pick_test {
+  var bag: Set[int]
+  var picked: int
+  action init = all { bag' = Set(1, 2, 3), picked' = 0 }
+  action pick_pos = {
+    nondet v = bag.filter(e => e > 0).oneOf()
+    all { bag' = bag, picked' = v }
+  }
+  action step = pick_pos
+  val inv_all = picked >= 0
+  run test_pick = init.then(pick_pos).expect(picked > 0)
 }
 """,
             ),
@@ -709,17 +714,6 @@ class QuintKovaSuite(unittest.TestCase):
         # R-04, R-05, R-06, R-07, R-10, R-14: fail-closed Unsupported pre-selection on unsound constructs.
         must_reject = [
             (
-                "reorder_assign_guard",
-                """module reorder_assign_guard {
-  var xs: List[int]
-  var x: int
-  action init = all { xs' = [], x' = 0 }
-  action step = all { x' = xs.head(), xs.length() > 0, xs' = xs }
-  val inv_all = true
-}
-""",
-            ),
-            (
                 "empty_map_setby",
                 """module empty_map_setby {
   var m: int -> int
@@ -744,13 +738,12 @@ class QuintKovaSuite(unittest.TestCase):
 """,
             ),
             (
-                "non_initial_init_test",
-                """module non_initial_init_test {
+                "bigint_beyond_i128",
+                """module bigint_beyond_i128 {
   var x: int
   action init = x' = 0
-  action step = x' = x + 1
+  action step = x' = 170141183460469231731687303715884105728
   val inv_all = x >= 0
-  run test_reinit = init.then(step).then(init).expect(x == 0)
 }
 """,
             ),
@@ -4005,6 +3998,742 @@ module appMod {
             verify_sanitizer=True,
         )
         self.assertEqual(sh_p23_u["overall"], "pass", sh_p23_u.get("errors"))
+
+    def test_29_v050_full_coverage_upgrades(self) -> None:
+        # ---- Upgrade 1: Non-recursive nested higher-order calls + genuine recursion rejected ----
+        hof_qnt = self._write_temp_qnt(
+            "v050_nested_hof",
+            """module v050_nested_hof {
+  type Item = { id: int, slot: int }
+  var items: List[Item]
+
+  pure def every(xs: List[Item], ok: Item => bool): bool =
+    xs.indices().forall(n => ok(xs.nth(n)))
+
+  action with_item(do_act: Item => bool): bool = {
+    nondet idx = items.indices().oneOf()
+    do_act(items.nth(idx))
+  }
+
+  action init = items' = [{ id: 1, slot: 10 }, { id: 2, slot: 20 }]
+  action bump(it: Item): bool =
+    items' = items.foldl([], (acc, x) => acc.append(if (x.id == it.id) { ...x, slot: x.slot + 1 } else x))
+  action step = with_item(it => bump(it))
+
+  val inv_all = every(items, a => every(items, b => a.id == b.id or a.slot != b.slot or a.slot >= 10))
+  run test_nested_hof = init.then(bump({ id: 1, slot: 10 })).expect(
+    every(items, a => every(items, b => a.id == b.id or a.slot != b.slot))
+  )
+}
+""",
+        )
+        sh_hof = runner.run_shadow_one(
+            hof_qnt, self.tc, cache_dir=self.shared_cache,
+            max_samples=40, max_steps=6, replay_traces=2, verify_sanitizer=True,
+        )
+        self.assertEqual(sh_hof["overall"], "pass", sh_hof.get("errors"))
+
+        # Genuine direct & closure-captured recursion must STILL fail closed in lower.py!
+        # (Quint's parser rejects syntactic cycles with QNT099, so we also inject cyclic AST calls
+        # directly to verify our lexical cycle guard and dynamic call-depth guard fail closed.)
+        import copy as _copy
+        rec_base = self._write_temp_qnt(
+            "v050_rec_ast_base",
+            """module v050_rec_ast_base {
+  var x: int
+  pure def apply1(f: int => int, v: int): int = f(v)
+  pure def helper(n: int): int = n
+  pure def bad(n: int): int = if (n <= 0) 0 else helper(n - 1)
+  pure def bad_hof(n: int): int = if (n <= 0) 0 else apply1(m => helper(m), n - 1)
+  action init = x' = 0
+  action step = x' = bad(2)
+  val inv_all = true
+}
+""",
+        )
+        doc_rb, _ = cache.typecheck_model(rec_base, self.tc)
+
+        def _rewrite_call(node: object, old_op: str, new_op: str) -> None:
+            if isinstance(node, dict):
+                if node.get("kind") == "app" and node.get("opcode") == old_op:
+                    node["opcode"] = new_op
+                for v in node.values():
+                    _rewrite_call(v, old_op, new_op)
+            elif isinstance(node, list):
+                for item in node:
+                    _rewrite_call(item, old_op, new_op)
+
+        doc_rec_direct = _copy.deepcopy(doc_rb)
+        for decl in doc_rec_direct["modules"][0]["declarations"]:
+            if decl.get("name") == "bad":
+                _rewrite_call(decl["expr"], "helper", "bad")
+        with self.assertRaises(Unsupported) as cm1:
+            lower.lower_typed_ast(doc_rec_direct)
+        self.assertIn("recursive definition unsupported", str(cm1.exception))
+
+        doc_rec_hof = _copy.deepcopy(doc_rb)
+        for decl in doc_rec_hof["modules"][0]["declarations"]:
+            if decl.get("name") == "bad_hof":
+                _rewrite_call(decl["expr"], "helper", "bad_hof")
+            if decl.get("name") == "step":
+                _rewrite_call(decl["expr"], "bad", "bad_hof")
+        with self.assertRaises(Unsupported) as cm2:
+            lower.lower_typed_ast(doc_rec_hof)
+        self.assertIn("recursive definition unsupported", str(cm2.exception))
+
+        # ---- Upgrade 2: Polymorphic fold_acc coercion during fixed-point inference ----
+        poly_fold_qnt = self._write_temp_qnt(
+            "v050_poly_fold_acc",
+            """module v050_poly_fold_acc {
+  type Slot = { tags: Set[str], scores: str -> int }
+  var slots: List[Slot]
+
+  action init = slots' = [{ tags: Set(), scores: Map() }, { tags: Set(), scores: Map() }]
+  action step = {
+    val updated = Set(0, 1).fold(
+      [{ tags: Set(), scores: Map() }, { tags: Set(), scores: Map() }],
+      (acc, i) => acc.replaceAt(i, {
+        tags: acc.nth(i).tags.union(Set("ok")),
+        scores: acc.nth(i).scores.put("k", i + 1),
+      })
+    )
+    slots' = updated
+  }
+  val inv_all = slots.length() == 2 and slots.indices().forall(i =>
+    slots.nth(i).tags.size() <= 1 and slots.nth(i).scores.keys().size() <= 1
+  )
+  run test_poly_fold = init.then(step).expect(
+    slots.nth(0).tags == Set("ok") and slots.nth(1).scores.get("k") == 2
+  )
+}
+""",
+        )
+        sh_poly = runner.run_shadow_one(
+            poly_fold_qnt, self.tc, cache_dir=self.shared_cache,
+            max_samples=30, max_steps=5, replay_traces=2, verify_sanitizer=True,
+        )
+        self.assertEqual(sh_poly["overall"], "pass", sh_poly.get("errors"))
+
+        # ---- Upgrade 3: Non-initial init in directed tests + include_tests=False cache separation ----
+        reinit_qnt = self._write_temp_qnt(
+            "v050_reinit_and_nondet",
+            """module v050_reinit_and_nondet {
+  var x: int
+  action init = x' = 0
+  action inc = x' = x + 1
+  action step = if (x < 5) inc else init
+  val inv_all = x >= 0 and x <= 5
+  run test_reinit = init.then(inc).expect(x == 1).then(init).expect(x == 0).then(inc).expect(x == 1 and inv_all)
+}
+""",
+        )
+        sh_reinit = runner.run_shadow_one(
+            reinit_qnt, self.tc, cache_dir=self.shared_cache,
+            max_samples=40, max_steps=8, replay_traces=2, verify_sanitizer=True,
+        )
+        self.assertEqual(sh_reinit["overall"], "pass", sh_reinit.get("errors"))
+
+        nondet_reinit_qnt = self._write_temp_qnt(
+            "v050_nondet_reinit",
+            """module v050_nondet_reinit {
+  var x: int
+  action init = any { x' = 0, x' = 1 }
+  action inc = x' = x + 1
+  action step = if (x < 4) inc else init
+  val inv_all = x >= 0 and x <= 4
+  run test_nondet_reinit = init.then(inc).expect(x >= 1).then(init).expect(x == 0 or x == 1)
+}
+""",
+        )
+        sh_nd_reinit = runner.run_shadow_one(
+            nondet_reinit_qnt, self.tc, cache_dir=self.shared_cache,
+            max_samples=30, max_steps=6, replay_traces=2,
+        )
+        self.assertEqual(sh_nd_reinit["overall"], "pass", sh_nd_reinit.get("errors"))
+
+        # Test include_tests=False skips test-only unsupported filter pick & separates cache keys
+        sim_only_qnt = self._write_temp_qnt(
+            "v050_sim_only_tests",
+            """module v050_sim_only_tests {
+  var bag: Set[int]
+  var picked: int
+  action init = all { bag' = Set(1, 2, 3), picked' = 0 }
+  action pick_pos = {
+    nondet v = bag.filter(e => e > 0).oneOf()
+    all { bag' = bag, picked' = v }
+  }
+  action step = pick_pos
+  val inv_all = picked >= 0 and picked <= 3
+  run test_filter_pick = init.then(pick_pos).expect(picked > 0)
+}
+""",
+        )
+        doc_so, _ = cache.typecheck_model(sim_only_qnt, self.tc)
+        with self.assertRaises(Unsupported):
+            lower.lower_typed_ast(doc_so, include_tests=True)
+        low_so = lower.lower_typed_ast(doc_so, include_tests=False)
+        self.assertFalse(low_so.include_tests)
+        self.assertEqual(len(low_so.tests), 0)
+        art_so = cache.compile_or_fetch(
+            sim_only_qnt, doc_so, self.tc, cache_dir=self.shared_cache, include_tests=False
+        )
+        r_so = cache.run_managed([str(art_so.binary_path), "--max-samples=50", "--max-steps=10"])
+        self.assertEqual(r_so["rc"], 0, r_so["out"])
+        # Cache key separation: include_tests=True vs False on a test-valid model produce distinct keys
+        k_t = cache.compute_cache_key(reinit_qnt, self.tc, include_tests=True)
+        k_f = cache.compute_cache_key(reinit_qnt, self.tc, include_tests=False)
+        self.assertNotEqual(k_t[0], k_f[0])
+
+        # ---- Upgrade 4: Partial assignment preceding guard / nondet in actionAll ----
+        partial_ok_qnt = self._write_temp_qnt(
+            "v050_partial_before_guard",
+            """module v050_partial_before_guard {
+  var mp: str -> int
+  var out: int
+  var ready: bool
+  action init = all { mp' = Map("a" -> 10, "b" -> 20), out' = 0, ready' = true }
+  action try_move = all {
+    out' = mp.get("a") + 1,
+    ready,
+    nondet k = Set("a", "b").oneOf()
+    all { mp' = mp.put(k, mp.get(k) + 1), ready' = not(ready) },
+  }
+  action reset = all { not(ready), mp' = mp, out' = out, ready' = true }
+  action step = any { try_move, reset }
+  val inv_all = out >= 0 and mp.keys() == Set("a", "b")
+  run test_rollback_guard = init.then(all { out' = mp.get("a") + 5, false, mp' = mp, ready' = ready }).fail()
+}
+""",
+        )
+        sh_part = runner.run_shadow_one(
+            partial_ok_qnt, self.tc, cache_dir=self.shared_cache,
+            max_samples=60, max_steps=10, replay_traces=3, verify_sanitizer=True,
+        )
+        self.assertEqual(sh_part["overall"], "pass", sh_part.get("errors"))
+
+        # Negative trap-order test: partial assignment BEFORE false guard MUST trap (matching Quint Rust)!
+        partial_trap_qnt = self._write_temp_qnt(
+            "v050_partial_trap_before_false",
+            """module v050_partial_trap_before_false {
+  var mp: str -> int
+  var out: int
+  action init = all { mp' = Map("a" -> 1), out' = 0 }
+  action step = all {
+    out' = mp.get("missing"),
+    false,
+    mp' = mp,
+  }
+  val inv_all = true
+}
+""",
+        )
+        doc_pt, _ = cache.typecheck_model(partial_trap_qnt, self.tc)
+        art_pt = cache.compile_or_fetch(partial_trap_qnt, doc_pt, self.tc, cache_dir=self.shared_cache)
+        r_pt = cache.run_managed([str(art_pt.binary_path), "--max-samples=5", "--max-steps=5"])
+        self.assertNotEqual(r_pt["rc"], 0, "partial write before false guard must trap, not return false")
+        self.assertIn("map get on missing key", r_pt["out"])
+        # Confirm official Quint Rust also traps on this exact model!
+        q_pt = cache.run_managed([
+            str(self.tc.quint_bin), "run", str(partial_trap_qnt),
+            "--backend=rust", "--max-samples=5", "--max-steps=5",
+        ])
+        self.assertNotEqual(q_pt["rc"], 0, f"Quint Rust should also trap: {q_pt['out']}")
+
+        # ---- Upgrade 5: Exact signed 128-bit integers (Qint128) ----
+        i128_qnt = self._write_temp_qnt(
+            "v050_qint128_full",
+            """module v050_qint128_full {
+  pure val I64_MAX = 9223372036854775807
+  pure val U64_MAX = 18446744073709551615
+  var total: int
+  var neg_v: int
+  var bag: Set[int]
+  var ledger: int -> int
+  var hist: List[int]
+
+  action init = all {
+    total' = U64_MAX,
+    neg_v' = -7,
+    bag' = Set(U64_MAX, I64_MAX + 1, -U64_MAX),
+    ledger' = Map(U64_MAX -> 100, -U64_MAX -> -100),
+    hist' = [I64_MAX, U64_MAX, U64_MAX + 1],
+  }
+  action step = {
+    nondet d = Set(-3, 2, 5).oneOf()
+    val next_tot = if (total < U64_MAX + 1000) total + d else U64_MAX
+    val q = (-7) / d
+    val r = (-7) % d
+    val prod = (I64_MAX + 1) * 4
+    val pw = 2 ^ 70
+    val rng = (-1).to(1).map(o => U64_MAX + o)
+    all {
+      total' = next_tot,
+      neg_v' = q + r + (prod / 4) - (I64_MAX + 1) + (pw / pw),
+      bag' = bag.union(rng),
+      ledger' = ledger.put(next_tot, ledger.get(U64_MAX) + 1),
+      hist' = hist.replaceAt(1, next_tot).slice(0, 3),
+    }
+  }
+  val inv_all = and {
+    total >= U64_MAX - 100,
+    bag.contains(U64_MAX),
+    bag.contains(-U64_MAX),
+    ledger.get(U64_MAX) >= 100,
+    hist.length() == 3,
+    hist.nth(0) == I64_MAX,
+    hist.nth(2) == U64_MAX + 1,
+  }
+  run test_i128_arith = init.then(all {
+    total' = U64_MAX + 1,
+    neg_v' = (-7) / 3 + (-7) % 3,
+    bag' = bag.union((U64_MAX - 1).to(U64_MAX + 1)),
+    ledger' = ledger.put(U64_MAX + 1, (I64_MAX + 1) * 2),
+    hist' = hist.replaceAt(0, (-U64_MAX) - 1),
+  }).expect(
+    total == 18446744073709551616
+    and neg_v == -3
+    and ledger.get(18446744073709551616) == 18446744073709551616
+    and hist.nth(0) == -18446744073709551616
+    and bag.size() == 5
+  )
+}
+""",
+        )
+        doc_128, _ = cache.typecheck_model(i128_qnt, self.tc)
+        low_128 = lower.lower_typed_ast(doc_128)
+        self.assertEqual(low_128.int_width, 128)
+        sh_128 = runner.run_shadow_one(
+            i128_qnt, self.tc, cache_dir=self.shared_cache,
+            oracle="typescript",
+            max_samples=40, max_steps=8, replay_traces=3, verify_sanitizer=True,
+        )
+        self.assertEqual(sh_128["overall"], "pass", sh_128.get("errors"))
+        # Also verify exact Quint Rust ITF replay parity on 128-bit model (without 128-bit .to() bounds which Quint Rust rejects with QNT601)
+        i128_rust_qnt = self._write_temp_qnt(
+            "v050_qint128_rust_parity",
+            """module v050_qint128_rust_parity {
+  pure val I64_MAX = 9223372036854775807
+  pure val U64_MAX = 18446744073709551615
+  var total: int
+  var ledger: int -> int
+  action init = all { total' = U64_MAX, ledger' = Map(U64_MAX -> 1) }
+  action step = {
+    nondet d = Set(-3, 2, 5).oneOf()
+    val nt = total + d
+    all { total' = nt, ledger' = ledger.put(nt, (I64_MAX + 1) * 2) }
+  }
+  val inv_all = total >= U64_MAX - 100 and ledger.keys().contains(U64_MAX)
+  run test_rust_i128 = init.then(all { total' = U64_MAX + 1, ledger' = ledger.put(U64_MAX + 1, 2) }).expect(total == 18446744073709551616)
+}
+""",
+        )
+        sh_128_r = runner.run_shadow_one(
+            i128_rust_qnt, self.tc, cache_dir=self.shared_cache,
+            oracle="rust",
+            max_samples=40, max_steps=8, replay_traces=4,
+        )
+        self.assertEqual(sh_128_r["overall"], "pass", sh_128_r.get("errors"))
+
+        # Check explicit int_width=128 vs 64 cache separation
+        k_64 = cache.compute_cache_key(reinit_qnt, self.tc, int_width=64)
+        k_128 = cache.compute_cache_key(reinit_qnt, self.tc, int_width=128)
+        self.assertNotEqual(k_64[0], k_128[0])
+
+        # Checked i128 overflow and I128_MIN / -1 must trap cleanly!
+        for label, body_expr in [
+            ("v050_i128_add_ovf", "170141183460469231731687303715884105727 + 1"),
+            ("v050_i128_div_min", "(-170141183460469231731687303715884105728) / (-1)"),
+        ]:
+            with self.subTest(i128_trap=label):
+                p = self._write_temp_qnt(
+                    label,
+                    f"""module {label} {{
+  var x: int
+  action init = x' = 0
+  action step = x' = {body_expr}
+  val inv_all = true
+}}
+""",
+                )
+                art = cache.compile_or_fetch(p, cache.typecheck_model(p, self.tc)[0], self.tc, cache_dir=self.shared_cache)
+                r = cache.run_managed([str(art.binary_path), "--max-samples=5", "--max-steps=5"])
+                self.assertNotEqual(r["rc"], 0, f"{label} did not trap: {r['out']}")
+                self.assertIn("integer overflow", r["out"])
+
+        # ---- Upgrade 6: Strengthened strict Set.fold + canonical Set.fold mode ----
+        # 6a. Newly strict order-independent patterns: List.replaceAt at injective index,
+        # filtered max, if (c >= id) c + 1 else id, and record max on injective key.
+        strict_fold_qnt = self._write_temp_qnt(
+            "v050_strict_set_fold",
+            """module v050_strict_set_fold {
+  type Entry = { id: int, score: int }
+  var board: List[int]
+  var next_id: int
+  var top_even: int
+  var best: Entry
+
+  action init = all {
+    board' = [0, 0, 0, 0],
+    next_id' = 0,
+    top_even' = -1,
+    best' = { id: -1, score: -1 },
+  }
+  action step = {
+    val ids = Set(0, 1, 2, 3)
+    val b2 = ids.fold(board, (acc, i) => acc.replaceAt(i, board.nth(i) + i + 1))
+    val nid = ids.fold(0, (id, c) => if (c >= id) c + 1 else id)
+    val te = ids.fold(-1, (m, c) => if (c % 2 == 0 and c > m) c else m)
+    val recs = ids.map(i => { id: i, score: (i % 3) * 10 })
+    val be = recs.fold(
+      { id: -1, score: -1 },
+      (cur, r) => if (r.score > cur.score or (r.score == cur.score and r.id > cur.id)) r else cur
+    )
+    all { board' = b2, next_id' = nid, top_even' = te, best' = be }
+  }
+  val inv_all = and {
+    board.length() == 4,
+    next_id == 0 or next_id == 4,
+    top_even == -1 or top_even == 2,
+    best.id == -1 or best.id == 2,
+  }
+  run test_strict_folds = init.then(step).expect(
+    board == [1, 2, 3, 4] and next_id == 4 and top_even == 2 and best == { id: 2, score: 20 }
+  )
+}
+""",
+        )
+        doc_sf, _ = cache.typecheck_model(strict_fold_qnt, self.tc)
+        low_sf = lower.lower_typed_ast(doc_sf, set_fold_order="strict")
+        self.assertFalse(low_sf.has_order_dependent_set_fold)
+        sh_sf = runner.run_shadow_one(
+            strict_fold_qnt, self.tc, cache_dir=self.shared_cache,
+            max_samples=40, max_steps=6, replay_traces=3, set_fold_order="strict", verify_sanitizer=True,
+        )
+        self.assertEqual(sh_sf["overall"], "pass", sh_sf.get("errors"))
+        self.assertEqual(sh_sf["itf_replay"], "verified")
+
+        # 6b. Canonical Set.fold mode on order-dependent accumulator (RecT with List + Map + Set + non-singleton extract)
+        canon_fold_qnt = self._write_temp_qnt(
+            "v050_canonical_set_fold",
+            """module v050_canonical_set_fold {
+  type Acc = { order: List[int], seen: Set[int], pos: int -> int }
+  var st: Acc
+  var picked: int
+
+  action init = all {
+    st' = { order: [], seen: Set(), pos: Map() },
+    picked' = 0,
+  }
+  action step = {
+    val xs = Set(3, 1, 2)
+    val next_st = xs.fold(
+      { order: [], seen: Set(), pos: Map() },
+      (acc, e) => {
+        order: acc.order.append(e),
+        seen: acc.seen.union(Set(e)),
+        pos: acc.pos.put(e, acc.order.length()),
+      }
+    )
+    val one = xs.fold(0, (_, x) => x)
+    all { st' = next_st, picked' = one }
+  }
+  val inv_all = st.seen.size() == st.order.length() and st.pos.keys() == st.seen and (picked == 0 or Set(1, 2, 3).contains(picked))
+  run test_canon_fold = init.then(step).expect(st.seen == Set(1, 2, 3) and st.order.length() == 3 and inv_all)
+}
+""",
+        )
+        doc_cf, _ = cache.typecheck_model(canon_fold_qnt, self.tc)
+        with self.assertRaises(Unsupported):
+            lower.lower_typed_ast(doc_cf, set_fold_order="strict")
+        low_cf = lower.lower_typed_ast(doc_cf, set_fold_order="canonical")
+        self.assertTrue(low_cf.has_order_dependent_set_fold)
+        self.assertGreaterEqual(low_cf.order_dependent_fold_count, 2)
+        # Cache key separation between strict and canonical
+        k_s = cache.compute_cache_key(canon_fold_qnt, self.tc, set_fold_order="strict")
+        k_c = cache.compute_cache_key(canon_fold_qnt, self.tc, set_fold_order="canonical")
+        self.assertNotEqual(k_s[0], k_c[0])
+        # Shadow auto mode falls back cleanly to canonical and marks itf_replay skipped!
+        sh_cf = runner.run_shadow_one(
+            canon_fold_qnt, self.tc, cache_dir=self.shared_cache,
+            max_samples=40, max_steps=6, replay_traces=2, set_fold_order="auto", verify_sanitizer=True,
+        )
+        self.assertEqual(sh_cf["overall"], "pass", sh_cf.get("errors"))
+        self.assertEqual(sh_cf["set_fold_order"], "canonical")
+        self.assertEqual(sh_cf["itf_replay"], "skipped_unspecified_set_fold_order")
+
+        # Broken inv_all in canonical Set.fold mode MUST still fail closed ([violation])!
+        canon_broken_qnt = self._write_temp_qnt(
+            "v050_canonical_broken_inv",
+            """module v050_canonical_broken_inv {
+  var xs: List[int]
+  action init = xs' = []
+  action step = xs' = Set(1, 2, 3).fold([], (acc, e) => acc.append(e))
+  val inv_all = xs.length() < 3
+}
+""",
+        )
+        art_cb = cache.compile_or_fetch(
+            canon_broken_qnt,
+            cache.typecheck_model(canon_broken_qnt, self.tc)[0],
+            self.tc,
+            cache_dir=self.shared_cache,
+            set_fold_order="canonical",
+            include_tests=False,
+        )
+        r_cb = cache.run_managed([str(art_cb.binary_path), "--max-samples=20", "--max-steps=5"])
+        self.assertNotEqual(r_cb["rc"], 0, "broken invariant in canonical Set.fold mode must fail closed")
+        self.assertIn("[violation]", r_cb["out"])
+
+        # ---- Adversarial Audit Regressions (P0-1 .. P2-2) ----
+
+        # P0-1: _unfold_for_order_check must abort on fold_eval (helper wrapping foldl AND local val wrapping foldl)
+        for label, src in [
+            (
+                "v050_p01_helper_foldl",
+                """module v050_p01_helper_foldl {
+  var xs: List[int]
+  pure def push_one(a: List[int], v: int): List[int] = [1].foldl(a, (cur, _) => cur.append(v))
+  action init = xs' = []
+  action step = xs' = Set(1, 2).fold([], (acc, e) => push_one(acc, e))
+  val inv_all = xs.length() <= 2
+}
+""",
+            ),
+            (
+                "v050_p01_local_foldl",
+                """module v050_p01_local_foldl {
+  var xs: List[int]
+  action init = xs' = []
+  action step = xs' = Set(1, 2).fold([], (acc, e) => {
+    val u = acc
+    val t = [1].foldl(u, (cur, _) => cur.append(e))
+    t
+  })
+  val inv_all = xs.length() <= 2
+}
+""",
+            ),
+        ]:
+            with self.subTest(p01=label):
+                p = self._write_temp_qnt(label, src)
+                doc_p01, _ = cache.typecheck_model(p, self.tc)
+                with self.assertRaises(Unsupported):
+                    lower.lower_typed_ast(doc_p01, set_fold_order="strict")
+                low_p01_c = lower.lower_typed_ast(doc_p01, set_fold_order="canonical")
+                self.assertTrue(low_p01_c.has_order_dependent_set_fold)
+
+        # P0-2: Guarded set_fold_sentinel must NOT spuriously panic on filtered-out elements or evaluate dead partial branches;
+        # and canonical mode must emit plain set_fold (not set_fold_sentinel).
+        p02_qnt = self._write_temp_qnt(
+            "v050_p02_guarded_sentinel",
+            """module v050_p02_guarded_sentinel {
+  var a: int
+  var b: int
+  action init = all { a' = 0, b' = -1 }
+  action step = all {
+    a' = Set(0, 5).fold(0, (acc, x) => if (x > 0 and (acc == 0 or x > acc)) x else acc),
+    b' = Set(0, 2).fold(-1, (acc, x) => if (x > 0 and (acc == -1 or (10 / x) > acc)) (10 / x) else acc),
+  }
+  val inv_all = (a == 0 or a == 5) and (b == -1 or b == 5)
+  run test_guarded_sentinels = init.then(step).expect(a == 5 and b == 5)
+}
+""",
+        )
+        sh_p02 = runner.run_shadow_one(
+            p02_qnt, self.tc, cache_dir=self.shared_cache,
+            max_samples=20, max_steps=4, replay_traces=2, set_fold_order="strict", verify_sanitizer=True,
+        )
+        self.assertEqual(sh_p02["overall"], "pass", sh_p02.get("errors"))
+        doc_p02, _ = cache.typecheck_model(p02_qnt, self.tc)
+        low_p02_c = lower.lower_typed_ast(doc_p02, set_fold_order="canonical")
+        self.assertTrue(low_p02_c.has_order_dependent_set_fold)
+        self.assertTrue(all(f.op != "set_fold_sentinel" for f in low_p02_c.folds.values()))
+        art_p02_c = cache.compile_or_fetch(
+            p02_qnt, doc_p02, self.tc, cache_dir=self.shared_cache, set_fold_order="canonical"
+        )
+        r_p02_c = cache.run_managed([str(art_p02_c.binary_path), "--tests"])
+        self.assertEqual(r_p02_c["rc"], 0, r_p02_c["out"])
+
+        # P0-3: map_put vs map_set must NOT share a mergeable map_const tag across ite branches
+        p03_qnt = self._write_temp_qnt(
+            "v050_p03_map_put_vs_set",
+            """module v050_p03_map_put_vs_set {
+  var m: int -> int
+  action init = m' = Map()
+  action step = m' = Set(1, 2).fold(Map(), (acc, x) => if (x == 1) acc.put(0, 42) else acc.set(0, 42))
+  val inv_all = true
+}
+""",
+        )
+        with self.assertRaises(Unsupported):
+            lower.lower_typed_ast(cache.typecheck_model(p03_qnt, self.tc)[0], set_fold_order="strict")
+
+        # P0-4: Short-circuit and/or trap-order dependence must be rejected in strict mode
+        for label, src in [
+            (
+                "v050_p04_filtered_and_trap",
+                """module v050_p04_filtered_and_trap {
+  var v: int
+  action init = v' = 2
+  action step = v' = Set(0, 1, 3).fold(2, (acc, x) => if (x < acc and (1 / (x - 1) != 0)) x else acc)
+  val inv_all = true
+}
+""",
+            ),
+            (
+                "v050_p04_bool_and_trap",
+                """module v050_p04_bool_and_trap {
+  var ok: bool
+  action init = ok' = true
+  action step = ok' = Set(1, 2).fold(true, (acc, x) => acc and (1 / (x - 2) != 0))
+  val inv_all = true
+}
+""",
+            ),
+        ]:
+            with self.subTest(p04=label):
+                p = self._write_temp_qnt(label, src)
+                with self.assertRaises(Unsupported):
+                    lower.lower_typed_ast(cache.typecheck_model(p, self.tc)[0], set_fold_order="strict")
+
+        # P1-1: Polymorphic row/compound coercion must never crash CodeEmitter; shared CompoundRefT coerces cleanly
+        from quint_kova import emit as emit_mod
+
+        p11_filter_qnt = self._write_temp_qnt(
+            "v050_p11_poly_set_filter",
+            """module v050_p11_poly_set_filter {
+  type R = { a: int, s: Set[int] }
+  var xs: Set[R]
+  pure def mk_filtered(k) = Set({ a: k, s: Set() }).filter(r => r.a == k)
+  action init = xs' = Set()
+  action step = xs' = mk_filtered(1)
+  val inv_all = xs.size() <= 1
+}
+""",
+        )
+        doc_p11f, _ = cache.typecheck_model(p11_filter_qnt, self.tc)
+        try:
+            low_p11f = lower.lower_typed_ast(doc_p11f)
+        except Unsupported:
+            pass  # Clean fail-closed pre-selection is expected!
+        else:
+            # If it lowers concretely, CodeEmitter must succeed with zero crashes.
+            emit_mod.CodeEmitter(low_p11f).build_sources()
+
+        p11_nth_qnt = self._write_temp_qnt(
+            "v050_p11_multi_field_nth",
+            """module v050_p11_multi_field_nth {
+  type Box = { nums: Set[int], tags: Set[str] }
+  var box: Box
+  action init = box' = { nums: Set(), tags: Set() }
+  action step = box' = [{ nums: Set(), tags: Set() }].nth(0)
+  val inv_all = box.nums.size() == 0 and box.tags.size() == 0
+  run test_multi_nth = init.then(step).expect(inv_all)
+}
+""",
+        )
+        sh_p11n = runner.run_shadow_one(
+            p11_nth_qnt, self.tc, cache_dir=self.shared_cache,
+            max_samples=20, max_steps=4, replay_traces=2,
+        )
+        self.assertEqual(sh_p11n["overall"], "pass", sh_p11n.get("errors"))
+
+        # P1-2: Partial assignment before false guard in nondet static init must trap in directed test (matching Quint)
+        p12_qnt = self._write_temp_qnt(
+            "v050_p12_nondet_init_trap",
+            """module v050_p12_nondet_init_trap {
+  var x: int
+  var y: int
+  action init = any {
+    all { x' = 1 / 0, false, y' = 0 },
+    all { x' = 1, y' = 2 },
+  }
+  action step = all { x' = x, y' = y }
+  val inv_all = true
+  run test_init_trap = init.expect(x == 1)
+}
+""",
+        )
+        doc_p12, _ = cache.typecheck_model(p12_qnt, self.tc)
+        art_p12 = cache.compile_or_fetch(p12_qnt, doc_p12, self.tc, cache_dir=self.shared_cache)
+        r_p12 = cache.run_managed([str(art_p12.binary_path), "--tests"])
+        self.assertNotEqual(r_p12["rc"], 0, f"nondet init partial trap before false guard must trap: {r_p12['out']}")
+        self.assertIn("division by zero", r_p12["out"])
+
+        # P2-1: q128_to_str emits valid Kova syntax (no inline `;`)
+        em_128 = emit_mod.CodeEmitter(low_128)
+        em_128.helpers.add("q128_to_str")
+        em_128.helpers.add("q128_u128")
+        _, main_128_str, _ = em_128.build_sources()
+        self.assertIn("fn (v: Qint128).to_str() String {", main_128_str)
+        self.assertNotIn("j -= 1; out->push", main_128_str)
+
+        # P2-2: itf_replay_status reports skipped_oracle_failed (with traces=0) when Quint sim fails
+        p22_qnt = self._write_temp_qnt(
+            "v050_p22_oracle_failed_replay",
+            """module v050_p22_oracle_failed_replay {
+  var x: int
+  action init = x' = 0
+  action step = x' = x + 1
+  val inv_all = x < 2
+}
+""",
+        )
+        sh_p22 = runner.run_shadow_one(
+            p22_qnt, self.tc, cache_dir=self.shared_cache,
+            max_samples=10, max_steps=5, replay_traces=2,
+        )
+        self.assertEqual(sh_p22["overall"], "fail")
+        self.assertEqual(sh_p22["itf_replay"], "skipped_oracle_failed")
+        self.assertEqual(sh_p22["kova"]["replay"]["traces"], 0)
+
+        # Re-audit P1-1: fold probe flag is thread-local (isolated across worker threads)
+        from quint_kova import types as qtypes_mod
+        import threading as _threading
+
+        seen_other_thread: list[bool] = []
+        prev_probe = qtypes_mod.set_in_fold_probe(True)
+        try:
+            self.assertTrue(qtypes_mod.in_fold_probe())
+            t = _threading.Thread(target=lambda: seen_other_thread.append(qtypes_mod.in_fold_probe()))
+            t.start()
+            t.join()
+            self.assertEqual(seen_other_thread, [False])
+        finally:
+            qtypes_mod.set_in_fold_probe(prev_probe)
+        self.assertFalse(qtypes_mod.in_fold_probe())
+
+        # Re-audit P2-1: discarded local_let trial with polymorphic body_ty rolls back folds & counts
+        p21_roll_qnt = self._write_temp_qnt(
+            "v050_p21_local_let_rollback",
+            """module v050_p21_local_let_rollback {
+  var st: { a: List[int], b: Set[int] }
+  action init = st' = { a: [], b: Set() }
+  action step = {
+    val tmp = [1].foldl(0, (_, _) => 1)
+    st' = { a: Set(1, 2).fold([tmp], (acc, e) => acc.append(tmp + e)), b: Set() }
+  }
+  val inv_all = st.a.length() <= 3 and st.b.size() == 0
+}
+""",
+        )
+        doc_p21r, _ = cache.typecheck_model(p21_roll_qnt, self.tc)
+        low_p21r = lower.lower_typed_ast(doc_p21r, set_fold_order="canonical", include_tests=False)
+        self.assertEqual(low_p21r.order_dependent_fold_count, 1)
+        # Ensure zero orphan folds reference deleted local_leaf IDs and codegen succeeds
+        for fd in low_p21r.folds.values():
+            for ex in (fd.coll, *fd.init_leaves, *fd.body_leaves):
+                stack = [ex]
+                while stack:
+                    cur = stack.pop()
+                    if isinstance(cur, qtypes_mod.Expr):
+                        if cur.op == "local_leaf":
+                            self.assertIn(int(cur.args[0]), low_p21r.local_types)
+                        for a in cur.args:
+                            stack.append(a)
+                    elif isinstance(cur, tuple):
+                        stack.extend(cur)
+        emit_mod.CodeEmitter(low_p21r).build_sources()
 
 
 if __name__ == "__main__":
