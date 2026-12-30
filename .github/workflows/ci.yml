@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-unit:
+    name: Static checks & unit tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install package
+        run: python3 -m pip install -e .
+      - name: Install Quint CLI
+        run: npm install --no-save @informalsystems/quint@0.35.0
+      - name: Bytecode compile & import check
+        run: |
+          python3 -m compileall -q src tests
+          quint-kova --version
+      - name: Syntax check flattener
+        run: node --check src/quint_kova/flatten_quint.mjs
+      - name: Verify synthetic fixtures typecheck under official Quint
+        run: |
+          for f in tests/fixtures/*.qnt; do
+            ./node_modules/.bin/quint typecheck "$f"
+          done
+      - name: Run full integration suite if KOVA_BIN is provided
+        if: ${{ env.KOVA_BIN != '' }}
+        env:
+          QUINT_BIN: ${{ github.workspace }}/node_modules/.bin/quint
+        run: |
+          python3 -B -W error::ResourceWarning -m unittest discover -s tests -v

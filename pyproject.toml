@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quint-kova"
+version = "0.4.0"
+description = "Official typed-AST Quint to Kova Next native compiler, simulator, ITF verifier, and shadow-mode runner"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+  { name = "Alex Shumihin" },
+]
+keywords = ["quint", "kova", "formal-verification", "model-checking", "simulation", "compiler"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Software Development :: Compilers",
+  "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+Homepage = "https://github.com/pioner92/quint-kova"
+Repository = "https://github.com/pioner92/quint-kova"
+Issues = "https://github.com/pioner92/quint-kova/issues"
+
+[project.scripts]
+quint-kova = "quint_kova.runner:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+quint_kova = ["flatten_quint.mjs"]
